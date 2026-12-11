@@ -228,12 +228,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "boxcar"
-version = "0.2.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "36f64beae40a84da1b4b26ff2761a5b895c12adc41dc25aaee1c4f2bbfe97a6e"
-
-[[package]]
 name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1218,13 +1212,12 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "lionturtle"
-version = "0.6.0"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "50416007f024fa96637d9c7a6a3e294e932441862f734d2a82b2e64aed0fad8a"
+checksum = "b4c9dc18d547728558db8408b149b02d8d2ee9322130c5cc8fe130747b9722ac"
 dependencies = [
  "arc-swap",
  "bbtree",
- "boxcar",
  "bytes",
  "crc32c",
  "crossbeam-skiplist",

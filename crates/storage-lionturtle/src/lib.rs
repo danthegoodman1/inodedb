@@ -10,8 +10,8 @@
 //! takes writes, the first as the store opens and the next ones behind it, and
 //! commits overwrite written blocks.
 //!
-//! lionturtle's file storage takes no lock, so the backend holds one beside the
-//! store's own directory, which lionturtle takes to hold only its files.
+//! lionturtle locks its store directory. Keep the lock beside it too, since
+//! InodeDB servers using lionturtle 0.6 check only that lock.
 
 use inodedb_core::keys::{self, KeyRange, KvRead, KvResult, KvWrite, Pairs, WriteSet};
 use inodedb_core::types::Version;
@@ -119,7 +119,7 @@ impl Lionturtle {
         Self::with(Arc::new(storage), Some(lock))
     }
 
-    /// Opens or creates the store on `storage`, with no lock.
+    /// Opens or creates the store using only the lock provided by `storage`.
     pub fn on(storage: Arc<dyn lionturtle::storage::Storage>) -> Result<Lionturtle, StorageError> {
         Self::with(storage, None)
     }
@@ -131,6 +131,8 @@ impl Lionturtle {
         let options = Options {
             cache_bytes: CACHE,
             preallocate_log: true,
+            // The first blob would make the store unreadable by lionturtle 0.6.
+            blob_threshold: usize::MAX,
             ..Options::default()
         };
         let db = Db::open(storage, options).map_err(failed)?;
@@ -240,10 +242,9 @@ impl Storage for Lionturtle {
     }
 }
 
-/// Deletes what the log holds below `below`, oldest first, a chunk at a time:
-/// lionturtle deletes key by key, and a crash partway leaves the log's newest
-/// entries whole. Entries below the newest never change, so commits go on
-/// meanwhile.
+/// Deletes log keys below `below` in chunks, oldest first, so a crash partway
+/// leaves the newest entries whole. Entries below the newest never change,
+/// so commits go on meanwhile.
 fn truncate_log(db: &Db, below: Version) -> Result<(), StorageError> {
     let mut entries = db.iter(&[LOG], Some(&log_key(below)));
     let mut deletes = Vec::with_capacity(TRUNCATE_CHUNK);
@@ -597,6 +598,18 @@ mod tests {
             assert_eq!(log.len(), 50);
             assert_eq!(store.wait_past(49).await.unwrap(), 50);
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn large_values_stay_in_the_tree() {
+        let store = on(&disk(1));
+        let mut writes = group(1);
+        writes.set(b"large".to_vec(), vec![7; 64 << 10]);
+        assert_eq!(
+            store.commit_group(None, Arc::new(writes)).await,
+            CommitOutcome::Committed
+        );
+        assert_eq!(store.shared.db.stats().blobs_written, 0);
     }
 
     /// A durable write that fails leaves its batch readable in the memtable. The
