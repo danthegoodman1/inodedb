@@ -1436,6 +1436,10 @@ LIONTURTLE_MUTANTS = [
         [(LIONTURTLE, "lock.try_lock().map_err(unavailable)?;", "")],
     ),
     (
+        "a large value changes the lionturtle store format",
+        [(LIONTURTLE, "blob_threshold: usize::MAX,", "")],
+    ),
+    (
         "a range on lionturtle keeps what the group set before it",
         [(LIONTURTLE, """if any_set {
                     let Batch { keys, ops } = &mut batch;

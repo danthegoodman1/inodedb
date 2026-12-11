@@ -13,5 +13,10 @@ fn a_second_opener_is_refused() {
         "the lock file admits one opener"
     );
     drop(first);
+    // A server using lionturtle 0.6 holds only the outer lock.
+    let lock = std::fs::File::open(dir.path().join("lock")).expect("opens the lock file");
+    lock.try_lock().expect("the first opener released the lock");
+    assert!(Lionturtle::open(dir.path()).is_err());
+    drop(lock);
     Lionturtle::open(dir.path()).expect("reopens once released");
 }
