@@ -7,7 +7,7 @@ Four machines:
 - **Metal,** for "Devices", "Operations", "Before and after", "Group commit", "Expiring records", "Sustained puts", "Failover" and "Path resolution": a Latitude.sh `f4.metal.medium` (AMD EPYC 4564P, 16 cores and 32 threads in two L3 groups, one NUMA node, 187 GiB) on Ubuntu 24.04 with Linux 6.8, its CPU governor at `performance`. Every store sits on one Micron 7450 NVMe drive (MTFDKCC1T9TFR), which reports no volatile write cache, under XFS. FoundationDB 7.3.79 runs one process per role on the `ssd-2` engine, with single replication and its data on the same drive: coordinator, cluster controller, master, commit proxy, GRV proxy, resolver, log, storage, ratekeeper, data distributor and consistency scan. `scripts/bench/setup` prepares the machine, and `scripts/bench/run` runs the benchmarks, checks that each role holds a process of its own, and records them in `fdb-roles.txt`. Every metal table comes from one sitting of about three hours. Each backend runs in its own process: in one process, whichever backend ran second lost up to 3%. Controls after the sitting stayed within 3% of its start on stats and within 5% on puts.
 - **EC2,** for "Network storage" and "Idle states": an i7ie.6xlarge (Intel Xeon Platinum 8559C, 24 vCPUs, 192 GiB) on Ubuntu 24.04 with Linux 7.0, with a gp3 volume provisioned at gp3's maximum of 80,000 IOPS and 2,000 MiB/s. Those runs predate the lionturtle backend. Its speed varies between sittings: on the same code and kernel, two instances launched later that day ran about 15% slower across the board, and path resolution, which touches neither disk nor network, 34% slower. So compare numbers only within one sitting on one machine.
 - **A Mac** for "Footprint" and "Freeing a subtree", which measure memory and CPU, and beside metal in "Path resolution": an Apple M3 Max (16 cores, 128 GB) on macOS 26.6.
-- **A Linux desktop** with an Intel Core Ultra 9 285 (24 cores, 125 GiB) on Ubuntu 26.04 with Linux 7.0 for "Bursts on FoundationDB", "Revocation", "Detaching beside many keys", "Freeing and claiming across tenants", "What FoundationDB charges small keys" and the key rows of "Footprint". The Footprint rows it shares with the Mac match byte for byte.
+- **A Linux desktop** with an Intel Core Ultra 9 285 (24 cores, 125 GiB) on Ubuntu 26.04 with Linux 7.0 for "Bursts on FoundationDB", "Nearby keys on FoundationDB", "Revocation", "Detaching beside many keys", "Freeing and claiming across tenants", "What FoundationDB charges small keys" and the key rows of "Footprint". The Footprint rows it shares with the Mac match byte for byte.
 
 Every run uses a release build.
 
@@ -155,22 +155,60 @@ scripts/fdb cargo run --release -p inodedb-tests --example bursts --features fdb
 
 One Rust client on one connection creates 100-byte files. It waits for every answer before starting the next burst. All writes in a burst are ready together. Each latency runs from that instant through building the requests to the individual reply. The benchmark checks every outcome and the number of committed versions. Batches per storage transaction come from the changes in the head's version and beat, including any background commits in the beat.
 
-The Linux desktop ran FoundationDB 7.3.79 in a container with one process, single replication and the memory storage engine, with 4 GiB available to storage. The server ran on two threads and the client on one. Each cell is the median of three five-second passes, alternating the same benchmark on `79ad264` and this tree, each pass on fresh prefixes.
+The Linux desktop ran FoundationDB 7.3.79 in a container with one process, single replication and the memory storage engine, with 4 GiB available to storage. The server ran on two threads and the client on one. Each cell is the median of three five-second passes, alternating the same benchmark on `79ad264` and `6aa4a3c`, each pass on fresh prefixes.
 
 | Server | Requests per burst | Puts per request | Files/s | Batches/s | Batches per storage transaction | p50 ms | p99 ms |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `79ad264` | 1 | 1 | 346 | 346 | 1.00 | 2.754 | 5.376 |
-| This tree | 1 | 1 | 343 | 343 | 1.00 | 2.757 | 5.729 |
+| `6aa4a3c` | 1 | 1 | 343 | 343 | 1.00 | 2.757 | 5.729 |
 | `79ad264` | 16 | 1 | 2,614 | 2,614 | 8.00 | 5.922 | 8.803 |
-| This tree | 16 | 1 | 4,630 | 4,630 | 15.65 | 3.302 | 5.991 |
+| `6aa4a3c` | 16 | 1 | 4,630 | 4,630 | 15.65 | 3.302 | 5.991 |
 | `79ad264` | 1 | 16 | 5,121 | 320 | 1.00 | 2.999 | 6.024 |
-| This tree | 1 | 16 | 4,983 | 311 | 1.00 | 3.002 | 6.388 |
+| `6aa4a3c` | 1 | 16 | 4,983 | 311 | 1.00 | 3.002 | 6.388 |
 
 The connection was still queuing requests when the engine took the first ones. On `79ad264` a burst of 16 independent requests averaged two storage commits. Checking the queue again as the writer works usually fits them into one, with no timer. For that same workload, throughput rose 77% and median latency fell 44%. Each request still has its own request id, version and log entry.
 
-The larger gain comes from having work ready together. Against one put at a time on this tree, 16 independent requests gave 13.5 times the throughput for 0.55 ms more at the median. One batch of 16 puts gave 14.5 times the file rate for 0.25 ms more, with one request id and one version for all 16 files. Waiting for more writes to arrive would add that wait to latency.
+The larger gain comes from having work ready together. Against one put at a time on `6aa4a3c`, 16 independent requests gave 13.5 times the throughput for 0.55 ms more at the median. One batch of 16 puts gave 14.5 times the file rate for 0.25 ms more, with one request id and one version for all 16 files. Waiting for more writes to arrive would add that wait to latency.
 
 Continuous writes already collect behind the commit in flight. In the `ops` benchmark at 64 clients on the same cluster, the median rate across five passes went from 8,928 to 8,840 puts/s and p50 from 6.58 to 6.62 ms. The median p99 rose from 14.72 to 15.98 ms, with no consistent direction. In the first three passes of two seconds each, p99 ranged from 13.98 to 32.12 ms before and 15.98 to 17.83 ms after. In two more passes of seven seconds each, reversing which build went first, the ranges were 14.10 to 16.50 ms before and 13.57 to 14.11 ms after.
+
+## Nearby keys on FoundationDB
+
+```console
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example nearby
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example nearby -- 6 1
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example nearby -- 6 16
+```
+
+The Linux desktop ran FoundationDB 7.3.79 with one process, single replication and the memory engine with 6 GiB for storage. The baseline is the burst change above, `6aa4a3c`, with the same example copied in. Each cell is the median of three runs per build, reversing the order on the second pair, with a fresh store each run and ten seconds between runs.
+
+The first command creates 100 directories of 1,000 files of 100 bytes each. A writer's storage handle with a known read version fetches 1,000 consecutive inode records per snapshot. The three API passes each start a new server without preload. One client stats every file by path, lists each directory with values, then creates another 1,000 files per directory. Each sample covers a whole directory, including the durable commit for the creates.
+
+| Work per call | Files/s before | Files/s after | Throughput | p50 ms before → after | p99 ms before → after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1,000 gets in `snapshot_read` | 286,921 | 5,329,317 | 18.57× | 3.472 → 0.181 | 3.941 → 0.397 |
+| 1,000 paths in `stat_many` | 121,580 | 542,206 | 4.46× | 8.215 → 1.839 | 8.994 → 2.231 |
+| 1,000 files in `list_with_values` | 119,051 | 551,567 | 4.63× | 8.382 → 1.801 | 9.003 → 2.117 |
+| 1,000 creates in one commit | 38,540 | 45,005 | 1.17× | 23.704 → 21.829 | 49.324 → 26.857 |
+
+The backend used to send 1,000 point reads in parallel. Now four range requests usually suffice for those inode records. Runs of at least 16 nearby gets share a page for up to 256 keys with a 64 KiB byte target. If an intervening key or large value fills the page, the remaining keys cost another round of point reads on the same transaction. Scattered keys and single gets still use point reads. The speedup applies to the storage work in a dense snapshot. The API also resolves paths, fills the cache and encodes replies, and a create still waits for its commit.
+
+In a separate check with `bursts` above, also three passes per build, 16 independent puts went from 4,488 to 4,555 batches/s, p50 from 3.347 to 3.268 ms and p99 from 6.253 to 6.038 ms. One batch of 16 puts went from 5,037 to 5,049 files/s, p50 from 2.997 to 2.981 ms and p99 from 5.932 to 6.655 ms. Disk sync times varied across runs. A single put's p99 ranged from 4.445 to 36.596 ms before and from 5.369 to 5.828 ms after.
+
+### Writes alongside storage reads
+
+The next two commands keep one gRPC client creating 100-byte files, one durable put at a time. In the same process, one or 16 readers loop over 20 directories of 1,000 files, fetching each directory's 1,000 consecutive inode records directly through `Storage::snapshot_read` at the latest read version. Each reader waits for its results before asking again. The readers bypass the server cache and share the FoundationDB client with the writer. The server and the benchmark each have two threads. Each cell is the median of three six-second passes per build, reversing the order on the second pair.
+
+| Readers | Operation | Rate/s before | Rate/s after | p50 ms before → after | p99 ms before → after |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | Inode records | 235,953 | 4,170,921 | 4.098 → 0.226 | 6.027 → 0.362 |
+| 1 | Puts | 234 | 341 | 4.154 → 2.801 | 8.744 → 5.312 |
+| 16 | Inode records | 185,186 | 10,239,191 | 85.816 → 1.546 | 121.463 → 2.439 |
+| 16 | Puts | 26 | 253 | 31.057 → 3.856 | 88.250 → 7.184 |
+
+Read rates count records and read latencies cover 1,000 records. With 16 readers competing for the FoundationDB client, puts rose 9.7×. The three passes delivered 26 puts/s each before, and 253, 255 and 181 after. This workload deliberately saturates the storage read path. Cached reads never reach it, and the write-only controls above show little change at 16 puts per burst.
+
+Two more pairs ran for 20 seconds per build with 16 readers (`-- 20 16`). The new build went first in the first pair, partly overlapping the workspace tests. Writes went from 24 to 225 puts/s, p99 from 92.489 to 10.308 ms. With the tests finished and the baseline going first, writes went from 25 to 268 puts/s, p99 from 90.236 to 5.719 ms.
 
 ## Expiring records
 

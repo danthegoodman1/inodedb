@@ -39,6 +39,12 @@ const LATEST: u8 = 0x02;
 /// the five seconds FoundationDB keeps old versions readable.
 const REUSE: Duration = Duration::from_secs(1);
 
+/// A range pays for itself over a run of small, nearby reads. Cap the
+/// number of keys and ask for one page so a sparse run stays cheap.
+const MIN_RUN: usize = 16;
+const MAX_RUN: usize = 256;
+const PAGE_BYTES: usize = 64 * 1024;
+
 /// The longest prefix, which with the tree's byte keeps the trait's keys
 /// within FoundationDB's.
 pub const MAX_PREFIX: usize = 10_000 - MAX_KEY - 1;
@@ -86,6 +92,22 @@ type Wrote = Option<(Vec<u8>, i64, Instant)>;
 
 fn unavailable(error: impl std::fmt::Display) -> StorageError {
     StorageError::Unavailable(error.to_string())
+}
+
+/// A hint only. Look for an increasing counter anywhere in equal-length
+/// keys, allowing a carry into the byte before it. Keys with a common
+/// suffix can be close together too.
+fn nearby(left: &KvRead, right: &KvRead) -> bool {
+    let (KvRead::Get(a), KvRead::Get(b)) = (left, right) else {
+        return false;
+    };
+    if a.len() != b.len() {
+        return false;
+    }
+    let Some(i) = a.iter().zip(b).position(|(x, y)| x != y) else {
+        return false;
+    };
+    a[i].checked_add(1) == Some(b[i]) && a.get(i + 2..) == b.get(i + 2..)
 }
 
 impl Fdb {
@@ -240,6 +262,76 @@ impl Fdb {
         })
     }
 
+    /// Send independent reads together, including any explicit scans.
+    async fn individual(
+        &self,
+        trx: &Transaction,
+        reads: &[KvRead],
+    ) -> Result<Vec<KvResult>, StorageError> {
+        try_join_all(reads.iter().map(|read| async {
+            Ok(match read {
+                KvRead::Get(key) => KvResult::Get(
+                    trx.get(&self.tree(key), true)
+                        .await
+                        .map_err(unavailable)?
+                        .map(|value| value.to_vec()),
+                ),
+                KvRead::Scan { range, limit } => {
+                    KvResult::Scan(self.scan(trx, range, *limit, true).await?)
+                }
+            })
+        }))
+        .await
+    }
+
+    /// Match one range page against strictly increasing gets. Extra keys
+    /// can fill the page, and a large value can end it early. Only a key
+    /// the page has passed or a finished range proves a miss.
+    async fn read_run(
+        &self,
+        trx: &Transaction,
+        reads: &[KvRead],
+    ) -> Result<Vec<KvResult>, StorageError> {
+        if reads.len() < MIN_RUN {
+            return self.individual(trx, reads).await;
+        }
+        fn key(read: &KvRead) -> &[u8] {
+            match read {
+                KvRead::Get(key) => key,
+                _ => unreachable!("only gets form runs"),
+            }
+        }
+        let first = self.tree(key(&reads[0]));
+        let last = self.tree(key(&reads[reads.len() - 1]));
+        let option = RangeOption {
+            limit: Some(reads.len()),
+            target_bytes: PAGE_BYTES,
+            mode: StreamingMode::WantAll,
+            ..RangeOption::from(first..=last)
+        };
+        let mut results = Vec::with_capacity(reads.len());
+        {
+            let page = trx.get_range(&option, 1, true).await.map_err(unavailable)?;
+            let strip = self.prefix.len() + 1;
+            let mut pairs = page
+                .iter()
+                .map(|p| (&p.key()[strip..], p.value()))
+                .peekable();
+            for wanted in reads.iter().map(key) {
+                while pairs.next_if(|(k, _)| *k < wanted).is_some() {}
+                if pairs.peek().is_none() && page.more() {
+                    break;
+                }
+                let found = pairs.next_if(|(k, _)| *k == wanted);
+                results.push(KvResult::Get(found.map(|(_, value)| value.to_vec())));
+            }
+        }
+        if results.len() < reads.len() {
+            results.extend(self.individual(trx, &reads[results.len()..]).await?);
+        }
+        Ok(results)
+    }
+
     /// The newest logged version, or zero.
     async fn latest(&self, trx: &Transaction) -> Result<Version, StorageError> {
         match trx
@@ -323,22 +415,15 @@ impl Storage for Fdb {
 
     async fn snapshot_read(&self, reads: Vec<KvRead>) -> Result<Vec<KvResult>, StorageError> {
         let trx = self.trx().await?;
-        // Every read goes out at once, so a round costs one trip to the
-        // cluster rather than one per key.
-        let results = try_join_all(reads.iter().map(|read| async {
-            Ok(match read {
-                KvRead::Get(key) => KvResult::Get(
-                    trx.get(&self.tree(key), true)
-                        .await
-                        .map_err(unavailable)?
-                        .map(|value| value.to_vec()),
-                ),
-                KvRead::Scan { range, limit } => {
-                    KvResult::Scan(self.scan(&trx, range, *limit, true).await?)
-                }
-            })
-        }))
-        .await;
+        let results =
+            if reads.len() < MIN_RUN || !reads.chunk_by(nearby).any(|r| r.len() >= MIN_RUN) {
+                self.individual(&trx, &reads).await
+            } else {
+                let runs = reads.chunk_by(nearby).flat_map(|r| r.chunks(MAX_RUN));
+                try_join_all(runs.map(|run| self.read_run(&trx, run)))
+                    .await
+                    .map(|parts| parts.into_iter().flatten().collect())
+            };
         // A read version too old to read, among other failures.
         if results.is_err() {
             self.forget();

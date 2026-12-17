@@ -1482,6 +1482,14 @@ LIONTURTLE_MUTANTS = [
 # `scripts/fdb python3 scripts/mutants --fdb`.
 FDB_MUTANTS = [
     (
+        "a range of gets takes the next key for a missing one",
+        [(FDB, "let found = pairs.next_if(|(k, _)| *k == wanted);", "let found = pairs.next();")],
+    ),
+    (
+        "a range of gets counts every key past its page as missing",
+        [(FDB, "if pairs.peek().is_none() && page.more() {", "if false {")],
+    ),
+    (
         "a group after the handle's own declares no read of the head",
         [(FDB, """trx.add_conflict_range(&head, &end, ConflictRangeType::Read)
             .map_err(unavailable)?;""", "let _ = (&head, &end, ConflictRangeType::Read);")],

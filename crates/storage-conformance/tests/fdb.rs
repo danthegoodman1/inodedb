@@ -6,6 +6,59 @@ use inodedb_storage_conformance::conformance;
 conformance!(Fdb::new());
 conformance!(@tests Fdb::new(); a_writers_handle_reads_from_its_latest_commit);
 
+/// A run of gets may share a range page. Missing keys, unrequested keys
+/// and the page ending early must leave each result in its own place.
+#[tokio::test(flavor = "multi_thread")]
+async fn nearby_gets_match_only_their_keys_and_finish_the_run() {
+    use inodedb_core::keys::{KeyRange, KvRead, KvResult};
+    use inodedb_storage::{MAX_VALUE, Storage, Txn};
+    use inodedb_storage_conformance::Backend;
+
+    let store = Fdb::new().fresh();
+    let mut txn = store.begin().await.expect("begin");
+    let key = |i: u16| i.to_be_bytes().to_vec();
+    let value = |i: u16| match i {
+        300 => Some(vec![3; MAX_VALUE]),
+        700.. => None,
+        _ if i.is_multiple_of(5) => None,
+        _ => Some(key(i)),
+    };
+    for i in 0..800 {
+        if let Some(bytes) = value(i) {
+            txn.set(&key(i), &bytes);
+        }
+        // More than a page of unrelated keys between keys we do want.
+        if (512..680).contains(&i) {
+            for suffix in [0, 1] {
+                let mut extra = key(i);
+                extra.push(suffix);
+                txn.set(&extra, b"other");
+            }
+        }
+    }
+    txn.commit().await.expect("commit");
+
+    let mut reads = vec![KvRead::Get(key(42))];
+    let mut expected = vec![KvResult::Get(value(42))];
+    for i in (0..800).chain([799, 22, 22, 21]) {
+        reads.push(KvRead::Get(key(i)));
+        expected.push(KvResult::Get(value(i)));
+    }
+    reads.push(KvRead::Scan {
+        range: KeyRange {
+            start: key(1),
+            end: key(8),
+        },
+        limit: 1,
+    });
+    expected.push(KvResult::Scan(vec![(key(1), key(1))]));
+    let results = store.snapshot_read(reads).await.expect("snapshot");
+    assert_eq!(results.len(), expected.len());
+    for (index, (got, want)) in results.iter().zip(&expected).enumerate() {
+        assert!(got == want, "read {index}");
+    }
+}
+
 /// FoundationDB charges a write of a small key several times the key's
 /// bytes: the key three times over when set, four when cleared, and a fixed
 /// sum for each write. A transaction of small keys fits as
