@@ -39,7 +39,7 @@ Every directory and file is an inode with a 64-bit id. Ids are never reused. An 
 
 A directory entry maps `(parent id, name)` to a child id, the child's kind, and the version that created the entry. A name is 1 to 255 bytes, contains neither `/` nor NUL, and is neither `.` nor `..`. Listings are in byte order of names.
 
-A directory has exactly one entry naming it. A file can have many, one per hardlink, and each link also writes a back-pointer from the file to its parent directory and name, so the server can find every directory that holds a file.
+A directory has exactly one entry naming it. A file can have many, one per hardlink, and each link also writes a back-pointer from the file to its parent directory and name, so the server can find every directory that holds a file. When a batch edits several names of the same file, it keeps the original link set and edits one working copy. The differences determine which back-pointers change, and both sets determine the directories the changefeed reaches.
 
 ### Paths
 

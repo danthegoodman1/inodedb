@@ -7,7 +7,7 @@ Four machines:
 - **Metal,** for "Devices", "Operations", "Before and after", "Group commit", "Expiring records", "Sustained puts", "Failover" and "Path resolution": a Latitude.sh `f4.metal.medium` (AMD EPYC 4564P, 16 cores and 32 threads in two L3 groups, one NUMA node, 187 GiB) on Ubuntu 24.04 with Linux 6.8, its CPU governor at `performance`. Every store sits on one Micron 7450 NVMe drive (MTFDKCC1T9TFR), which reports no volatile write cache, under XFS. FoundationDB 7.3.79 runs one process per role on the `ssd-2` engine, with single replication and its data on the same drive: coordinator, cluster controller, master, commit proxy, GRV proxy, resolver, log, storage, ratekeeper, data distributor and consistency scan. `scripts/bench/setup` prepares the machine, and `scripts/bench/run` runs the benchmarks, checks that each role holds a process of its own, and records them in `fdb-roles.txt`. Every metal table comes from one sitting of about three hours. Each backend runs in its own process: in one process, whichever backend ran second lost up to 3%. Controls after the sitting stayed within 3% of its start on stats and within 5% on puts.
 - **EC2,** for "Network storage" and "Idle states": an i7ie.6xlarge (Intel Xeon Platinum 8559C, 24 vCPUs, 192 GiB) on Ubuntu 24.04 with Linux 7.0, with a gp3 volume provisioned at gp3's maximum of 80,000 IOPS and 2,000 MiB/s. Those runs predate the lionturtle backend. Its speed varies between sittings: on the same code and kernel, two instances launched later that day ran about 15% slower across the board, and path resolution, which touches neither disk nor network, 34% slower. So compare numbers only within one sitting on one machine.
 - **A Mac** for "Footprint" and "Freeing a subtree", which measure memory and CPU, and beside metal in "Path resolution": an Apple M3 Max (16 cores, 128 GB) on macOS 26.6.
-- **A Linux desktop** with an Intel Core Ultra 9 285 (24 cores, 125 GiB) on Ubuntu 26.04 with Linux 7.0 for "Bursts on FoundationDB", "Nearby keys on FoundationDB", "Revocation", "Detaching beside many keys", "Freeing and claiming across tenants", "What FoundationDB charges small keys" and the key rows of "Footprint". The Footprint rows it shares with the Mac match byte for byte.
+- **A Linux desktop** with an Intel Core Ultra 9 285 (24 cores, 125 GiB) on Ubuntu 26.04 with Linux 7.0 for "Bursts on FoundationDB", "Nearby keys on FoundationDB", "Hardlink batches on FoundationDB", "Revocation", "Detaching beside many keys", "Freeing and claiming across tenants", "What FoundationDB charges small keys" and the key rows of "Footprint". The Footprint rows it shares with the Mac match byte for byte.
 
 Every run uses a release build.
 
@@ -250,6 +250,36 @@ With both changes, cold replacements gained 56% over `a8d50d5`. One 15-second ru
 Continuous 100-byte creates varied more. Two preliminary two-second runs of the new build overlapped other test clusters starting up and saw p99 of 67 and 218 ms at 64 clients. FoundationDB logged a 205 ms disk sync. We repeated the test in isolation on a fresh cluster for five seconds per client count, three times per build. Medians against `a8d50d5` were 192 → 206 puts/s at one client and 8,224 → 8,525 at 64. At 64 clients p50 went from 6.736 to 6.840 ms and p99 from 13.757 to 13.735 ms. Rates on the new build ranged from 5,648 to 9,881 puts/s, so these runs establish no clear speedup for small writes alone.
 
 A longer check of the option alone ran `ops` for 12 seconds per client count on `981615c` and then with the option. One client measured 349 → 343 puts/s and p99 of 4.411 → 5.600 ms. At 64 clients the figures were 8,392 → 8,146 puts/s and 18.869 → 17.344 ms.
+
+## Hardlink batches on FoundationDB
+
+```console
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example hardlinks -- 2048 20 2048
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example hardlinks -- 2048 20 1
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example hardlinks -- 8192 6 1
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example hardlinks -- 1024 20 1 8192
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example hardlinks -- 1024 20 1 16384
+```
+
+One gRPC client adds names for existing files, renames those names into a second directory and unlinks them. Each step is one commit. The arguments give the names per commit, repetitions, source files and extra names already in place. Setup and the final link count check run outside the timing. Latencies cover building a whole batch through its reply. No other clients run.
+
+Previously each edit copied the file's current link set. A batch now keeps the original names and edits one working copy per file. This change is in the core shared by all backends. These measurements used the Linux desktop and single-process FoundationDB 7.3.79 cluster with the 8 GiB memory engine described above. Cells are medians of three passes per build against `47e89c1`, alternating the order of each pair, using the same example and fresh prefixes.
+
+| Names per batch | Source files | Extra names | Operation | Ops/s before → after | Batch p50 ms before → after |
+| ---: | ---: | ---: | --- | ---: | ---: |
+| 2,048 | 2,048 | 0 | Link | 75,883 → 79,569 | 26.940 → 25.531 |
+| 2,048 | 2,048 | 0 | Rename | 56,433 → 56,360 | 35.745 → 35.796 |
+| 2,048 | 2,048 | 0 | Unlink | 73,206 → 72,710 | 27.814 → 28.017 |
+| 2,048 | 1 | 0 | Link | 52,447 → 104,803 | 38.991 → 18.926 |
+| 2,048 | 1 | 0 | Rename | 27,403 → 58,243 | 74.024 → 34.867 |
+| 2,048 | 1 | 0 | Unlink | 51,635 → 107,263 | 39.500 → 18.910 |
+| 8,192 | 1 | 0 | Rename | 11,564 → 79,873 | 706.623 → 102.934 |
+| 1,024 | 1 | 8,192 | Link | 11,157 → 73,788 | 90.811 → 11.762 |
+| 1,024 | 1 | 16,384 | Link | 6,248 → 85,485 | 165.281 → 11.254 |
+| 1,024 | 1 | 16,384 | Rename | 5,791 → 49,648 | 175.049 → 20.613 |
+| 1,024 | 1 | 16,384 | Unlink | 6,237 → 74,109 | 164.204 → 13.566 |
+
+The largest gains depend on editing many names of one heavily linked file. Adding 1,024 names with 16,384 already present was 13.68× faster. The slowest link batch in each 20-batch pass took a median of 174.591 → 18.629 ms. With one edit per source file the rates stayed within 5% of the baseline.
 
 ## Expiring records
 

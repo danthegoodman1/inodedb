@@ -72,6 +72,13 @@ fn fail<T>(error: Error) -> Step<T> {
     Err(Halt::Fail(error))
 }
 
+/// What an op needs to start editing a file's links once all its checks
+/// pass. Only the first edit of an existing file reads its original links.
+struct LinkEdit {
+    ino: Ino,
+    before: Option<Links>,
+}
+
 struct Exec<'a> {
     base: &'a dyn View,
     delta: Delta,
@@ -906,14 +913,23 @@ impl Exec<'_> {
         Ok(())
     }
 
-    fn put_links(&mut self, ino: Ino, after: Links) -> Step<()> {
+    fn prepare_links(&self, ino: Ino) -> Step<LinkEdit> {
         let before = if self.delta.links.contains_key(&ino) || self.delta.created.contains(&ino) {
             None
         } else {
             Some(self.base.backptrs(ino)?)
         };
-        self.delta.set_links(ino, before, after);
-        Ok(())
+        Ok(LinkEdit { ino, before })
+    }
+
+    /// Preserve the original set for the write set and changefeed. Later
+    /// edits in this batch update the same set of current names in place.
+    fn edit_links(&mut self, LinkEdit { ino, before }: LinkEdit) -> &mut Links {
+        let change = self.delta.links.entry(ino).or_insert_with(|| Change {
+            after: before.clone(),
+            before,
+        });
+        change.after.get_or_insert_default()
     }
 
     fn touch(&mut self, dir: Ino) -> Step<()> {
@@ -1048,7 +1064,8 @@ impl Exec<'_> {
                 self.delta.values.insert((ino, self.version), value.clone());
                 let entry = self.entry_for(ino, Kind::File);
                 self.put_entry(dir, name, Some(entry))?;
-                self.put_links(ino, Links::from([(dir, Name::from(name))]))?;
+                self.delta
+                    .set_links(ino, None, Links::from([(dir, Name::from(name))]));
                 self.touch(dir)?;
                 Ok(Some(ino))
             }
@@ -1101,15 +1118,14 @@ impl Exec<'_> {
             return fail(Error::IsDir);
         };
         let mut inode = self.must_inode(source.child)?;
-        let mut links = self.links(source.child)?;
+        let links = self.prepare_links(source.child)?;
         self.must_inode(to_dir)?;
         inode.nlink += 1;
         inode.version = self.version;
         self.put_inode(source.child, inode)?;
         let entry = self.entry_for(source.child, Kind::File);
         self.put_entry(to_dir, to_name, Some(entry))?;
-        links.insert((to_dir, Name::from(to_name)));
-        self.put_links(source.child, links)?;
+        self.edit_links(links).insert((to_dir, Name::from(to_name)));
         self.touch(to_dir)?;
         Ok(Some(source.child))
     }
@@ -1149,11 +1165,10 @@ impl Exec<'_> {
 
     fn unlink_file(&mut self, dir: Ino, name: &[u8], entry: Entry) -> Step<()> {
         let inode = self.must_inode(entry.child)?;
-        let mut links = self.links(entry.child)?;
+        let links = self.prepare_links(entry.child)?;
         self.must_inode(dir)?;
         self.put_entry(dir, name, None)?;
-        links.remove(&(dir, Name::from(name)));
-        self.put_links(entry.child, links)?;
+        self.edit_links(links).remove(&(dir, Name::from(name)));
         self.touch(dir)?;
         self.drop_link(entry.child, inode, dir)
     }
@@ -1266,14 +1281,14 @@ impl Exec<'_> {
         }
         let source_inode = self.must_inode(source.child)?;
         let source_links = match source.kind {
-            Kind::File => Some(self.links(source.child)?),
+            Kind::File => Some(self.prepare_links(source.child)?),
             Kind::Dir => None,
         };
         let replaced = match target {
             Some(target) => {
                 let inode = self.must_inode(target.child)?;
                 let links = match target.kind {
-                    Kind::File => Some(self.links(target.child)?),
+                    Kind::File => Some(self.prepare_links(target.child)?),
                     Kind::Dir => None,
                 };
                 Some((target, inode, links))
@@ -1290,10 +1305,10 @@ impl Exec<'_> {
         let moved = self.entry_for(source.child, source.kind);
         self.put_entry(to_dir, to_name, Some(moved))?;
         match source_links {
-            Some(mut links) => {
+            Some(edit) => {
+                let links = self.edit_links(edit);
                 links.remove(&(from_dir, Name::from(from_name)));
                 links.insert((to_dir, Name::from(to_name)));
-                self.put_links(source.child, links)?;
             }
             None if from_dir != to_dir => {
                 let mut inode = source_inode;
@@ -1305,9 +1320,8 @@ impl Exec<'_> {
         }
         if let Some((target, inode, links)) = replaced {
             match links {
-                Some(mut links) => {
-                    links.remove(&(to_dir, Name::from(to_name)));
-                    self.put_links(target.child, links)?;
+                Some(edit) => {
+                    self.edit_links(edit).remove(&(to_dir, Name::from(to_name)));
                     self.drop_link(target.child, inode, to_dir)?;
                 }
                 None => self.free_dir(target.child, inode)?,
@@ -1340,11 +1354,11 @@ impl Exec<'_> {
         let source_inode = self.must_inode(source.child)?;
         let target_inode = self.must_inode(target.child)?;
         let source_links = match source.kind {
-            Kind::File => Some(self.links(source.child)?),
+            Kind::File => Some(self.prepare_links(source.child)?),
             Kind::Dir => None,
         };
         let target_links = match target.kind {
-            Kind::File => Some(self.links(target.child)?),
+            Kind::File => Some(self.prepare_links(target.child)?),
             Kind::Dir => None,
         };
         self.must_inode(from_dir)?;
@@ -1376,10 +1390,10 @@ impl Exec<'_> {
         ];
         for (ino, mut inode, links, (old_dir, old_name), (new_dir, new_name)) in sides {
             match links {
-                Some(mut links) => {
+                Some(edit) => {
+                    let links = self.edit_links(edit);
                     links.remove(&(old_dir, Name::from(old_name)));
                     links.insert((new_dir, Name::from(new_name)));
-                    self.put_links(ino, links)?;
                 }
                 None if old_dir != new_dir => {
                     inode.parent = new_dir;

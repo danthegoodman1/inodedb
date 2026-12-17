@@ -146,6 +146,63 @@ fn hardlinks_share_a_file_and_count_links() {
 }
 
 #[test]
+fn a_batch_keeps_the_first_and_last_names_of_each_file() {
+    use inodedb_core::log::LogEntry;
+
+    let mut h = Harness::new();
+    h.ops([
+        mkdir("old"),
+        mkdir("new"),
+        put("old/a", "a"),
+        link("old/a", "old/other"),
+        put("new/b", "b"),
+        put("new/z", "z"),
+    ]);
+    let mut ino = |path| match h.stat(path) {
+        QueryResult::Stat { ino, .. } => ino,
+        other => panic!("{path}: {other:?}"),
+    };
+    let dirs = [ino("old"), ino("new")];
+    let files = [ino("old/a"), ino("new/b")];
+    h.writer.evict_all();
+    let result = h.ops([
+        link("old/a", "new/x"),
+        link("new/x", "new/y"),
+        link("new/x", "new/b"),
+        rename("old/a", "new/b", RenameFlag::Exchange),
+        link("old/a", "old/b"),
+        rename("new/x", "new/z", RenameFlag::Replace),
+        unlink("old/other"),
+        unlink("new/y"),
+    ]);
+    assert_eq!(
+        applied(&result),
+        [true, true, false, true, true, true, true, true]
+    );
+    // The changefeed reaches both directories even after the last name
+    // in the original directory has gone.
+    let log = h.storage.log_now(result.version, 1);
+    let entry = LogEntry::decode(&log[0].1).expect("log entry");
+    for ino in files {
+        let file = entry.inodes.iter().find(|e| e.ino == ino).expect("file");
+        assert_eq!(file.holders, dirs);
+    }
+    h.writer.evict_all();
+    for (path, expected, count) in [
+        ("new/b", files[0], 2),
+        ("new/z", files[0], 2),
+        ("old/a", files[1], 2),
+        ("old/b", files[1], 2),
+    ] {
+        let QueryResult::Stat { ino, inode } = h.stat(path) else {
+            panic!("missing {path}");
+        };
+        assert_eq!((ino, inode.nlink), (expected, count));
+    }
+    assert!(h.fsck().is_empty(), "{:?}", h.fsck());
+}
+
+#[test]
 fn rmdir_needs_an_empty_directory() {
     let mut h = Harness::new();
     h.ops([mkdir("d"), put("d/f", "v"), put("f", "v")]);

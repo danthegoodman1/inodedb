@@ -1012,6 +1012,22 @@ pub async fn hard_links_count<B: Backend>(backend: &mut B) {
     db.commit([Op::unlink("f")]).await.expect("commits");
     let g = db.read("d/g").await.expect("reads");
     assert_eq!((&g.value[..], g.inode.nlink), (&b"shared"[..], 1));
+    let commit = db
+        .commit([
+            Op::link("d/g", "a"),
+            Op::link("a", "b"),
+            Op::rename("a", "c"),
+            Op::unlink("d/g"),
+        ])
+        .await
+        .expect("commits");
+    assert!(commit.all_applied());
+    for path in ["b", "c"] {
+        let inode = db.stat(path).await.expect("stats");
+        assert_eq!(inode.handle, f.handle);
+        assert_eq!(inode.nlink, 2);
+    }
+    assert!(db.check().await.expect("checks").problems.is_empty());
     let commit = db.commit([Op::link("d", "e")]).await.expect("commits");
     assert_eq!(
         commit.outcomes[0],

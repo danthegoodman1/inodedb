@@ -89,6 +89,15 @@ MUTANTS = [
           "inode.version = self.version;\n        if inode.nlink == 1 {")],
     ),
     (
+        "each link edit forgets earlier names in its batch",
+        [(EXEC, "change.after.get_or_insert_default()", """change.after = change.before.clone();
+        change.after.get_or_insert_default()""")],
+    ),
+    (
+        "editing links loses the file's original names",
+        [(EXEC, "after: before.clone(), before,", "after: before.clone(), before: None,")],
+    ),
+    (
         "an op applies though the op it names was skipped",
         [(EXEC, "Pred::Applied(index) => outcomes.get(*index).is_some_and(Outcome::applied),",
           "Pred::Applied(index) => *index < outcomes.len(),")],
