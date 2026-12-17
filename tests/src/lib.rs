@@ -547,6 +547,29 @@ pub async fn when_fences_the_batch<B: Backend>(backend: &mut B) {
     assert!(result.outcomes[0].applied());
     assert_eq!(result.outcomes[1], Outcome::Skipped(Skip::When(1)));
     assert_eq!(fs(db.stat("stale").await), FsError::NotFound);
+
+    let link = db
+        .commit([Op::link("owner", "alias")])
+        .await
+        .expect("links");
+    let mut batch = db
+        .batch()
+        .when(Cond::is_dir("z"))
+        .when(Cond::version_is("owner", link.version));
+    batch.push(Op::put("z/first", "ok"));
+    batch.push(Op::put("alias", "last"));
+    batch.push(Op::mkdir("late"));
+    batch.push(Op::mkdir("later"));
+    let result = batch.commit().await.expect("commits");
+    assert!(result.outcomes[..2].iter().all(Outcome::applied));
+    assert_eq!(
+        &result.outcomes[2..],
+        &[
+            Outcome::Skipped(Skip::When(1)),
+            Outcome::Skipped(Skip::When(1))
+        ]
+    );
+    assert_eq!(fs(db.stat("later").await), FsError::NotFound);
 }
 
 pub async fn renaming_moves_a_subtree<B: Backend>(backend: &mut B) {

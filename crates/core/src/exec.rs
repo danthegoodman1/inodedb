@@ -91,7 +91,17 @@ struct LinkEdit {
     before: Option<Links>,
 }
 
+/// A successful batch condition can be reused until an op changes a
+/// name on a checked path, a version it checked or a directory it found
+/// empty. Names include the first missing component of an absent path.
+#[derive(Default)]
+struct Checked<'a> {
+    names: BTreeMap<Ino, BTreeSet<&'a [u8]>>,
+    inodes: BTreeSet<Ino>,
+}
+
 struct Exec<'a> {
+    checked: Option<Checked<'a>>,
     base: &'a dyn View,
     delta: Delta,
     root: Ino,
@@ -117,12 +127,13 @@ pub fn execute(input: Input<'_>, base: &dyn View) -> Result<Executed, Vec<Read>>
         next_ino: input.next_ino,
         reaping: BTreeMap::new(),
         queued: 0,
+        checked: None,
     };
     let mut outcomes: Vec<Outcome> = Vec::with_capacity(batch.ops.len());
     let mut needs = BTreeSet::new();
     let mut first_skip = None;
     for (index, spec) in batch.ops.iter().enumerate() {
-        let outcome = match exec.run(spec, &batch.when, &outcomes, &mut needs) {
+        let outcome = match exec.run(spec, batch, &outcomes, &mut needs) {
             Ok(outcome) => outcome,
             // Every following op would stop at the same batch condition.
             Err(Pending::When) => break,
@@ -136,6 +147,11 @@ pub fn execute(input: Input<'_>, base: &dyn View) -> Result<Executed, Vec<Read>>
         }
         outcomes.push(outcome);
         if batch.all_or_nothing && first_skip.is_some() {
+            break;
+        }
+        // No later op can change the state once the batch condition fails.
+        if matches!(outcome, Outcome::Skipped(Skip::Pred(PredSource::When(_)))) {
+            outcomes.resize(batch.ops.len(), outcome);
             break;
         }
     }
@@ -172,10 +188,11 @@ pub fn execute(input: Input<'_>, base: &dyn View) -> Result<Executed, Vec<Read>>
     }
     let committed = !exec.delta.is_empty();
     let (holders, chains) = if committed {
+        let holders = exec.holders();
         let chains = exec
-            .chains()
+            .chains(&holders)
             .map_err(|needs| needs.into_iter().collect::<Vec<_>>())?;
-        (exec.holders(), chains)
+        (holders, chains)
     } else {
         (BTreeMap::new(), BTreeMap::new())
     };
@@ -215,6 +232,7 @@ pub fn execute_key(
         next_ino: 0,
         reaping: BTreeMap::new(),
         queued: 0,
+        checked: None,
     };
     let failed = match op {
         KeyOp::Mint {
@@ -291,6 +309,7 @@ pub fn execute_expiry(ids: &[KeyId], now: Millis, version: Version, base: &dyn V
         next_ino: 0,
         reaping: BTreeMap::new(),
         queued: 0,
+        checked: None,
     };
     for id in ids {
         if exec.key(*id).is_some_and(|record| !record.live(now)) {
@@ -344,6 +363,7 @@ pub fn execute_reap<'a>(
             .map(|subtree| (subtree.top, subtree.above))
             .collect(),
         queued: 0,
+        checked: None,
     };
     let mut needs = BTreeSet::new();
     let mut freed = 0;
@@ -366,11 +386,12 @@ pub fn execute_reap<'a>(
     if !needs.is_empty() {
         return Err(needs.into_iter().collect());
     }
+    let holders = exec.holders();
     let chains = exec
-        .chains()
+        .chains(&holders)
         .map_err(|needs| needs.into_iter().collect::<Vec<_>>())?;
     Ok(Executed {
-        holders: exec.holders(),
+        holders,
         chains,
         committed: !exec.delta.is_empty(),
         next_ino: 0,
@@ -460,20 +481,26 @@ fn chain_until(view: &dyn View, dir: Ino, tops: &BTreeMap<Ino, &[Ino]>) -> Looku
     Ok(chain)
 }
 
-impl Exec<'_> {
+impl<'a> Exec<'a> {
     fn run(
         &mut self,
         spec: &OpSpec,
-        when: &[Pred],
+        batch: &'a Batch,
         outcomes: &[Outcome],
         needs: &mut BTreeSet<Read>,
     ) -> Result<Outcome, Pending> {
-        match self.check(when, outcomes, needs) {
-            Check::Passed => {}
-            Check::Failed(i) => return Ok(Outcome::Skipped(Skip::Pred(PredSource::When(i)))),
-            Check::Pending => return Err(Pending::When),
+        if !batch.when.is_empty() && self.checked.is_none() {
+            // Track just the first check. After an invalidation use ordinary
+            // checks, so a batch changing a watched name on every op never
+            // rebuilds the index on every op.
+            let mut watched = (outcomes.is_empty() && batch.ops.len() > 1).then(Checked::default);
+            match self.check(&batch.when, outcomes, needs, watched.as_mut()) {
+                Check::Passed => self.checked = watched,
+                Check::Failed(i) => return Ok(Outcome::Skipped(Skip::Pred(PredSource::When(i)))),
+                Check::Pending => return Err(Pending::When),
+            }
         }
-        match self.check(&spec.cond, outcomes, needs) {
+        match self.check(&spec.cond, outcomes, needs, None) {
             Check::Passed => {}
             Check::Failed(i) => return Ok(Outcome::Skipped(Skip::Pred(PredSource::Cond(i)))),
             Check::Pending => return Err(Pending::Op),
@@ -490,10 +517,16 @@ impl Exec<'_> {
 
     /// Gather misses up to the first known failure. A later failure
     /// cannot be reported until we know whether earlier predicates hold.
-    fn check(&self, preds: &[Pred], outcomes: &[Outcome], needs: &mut BTreeSet<Read>) -> Check {
+    fn check<'p>(
+        &self,
+        preds: &'p [Pred],
+        outcomes: &[Outcome],
+        needs: &mut BTreeSet<Read>,
+        mut watched: Option<&mut Checked<'p>>,
+    ) -> Check {
         let mut result = Check::Passed;
         for (index, pred) in preds.iter().enumerate() {
-            match self.holds(pred, outcomes) {
+            match self.holds(pred, outcomes, watched.as_deref_mut()) {
                 Ok(true) => {}
                 Ok(false) | Err(Halt::Fail(_)) => {
                     if matches!(result, Check::Passed) {
@@ -513,24 +546,47 @@ impl Exec<'_> {
         result
     }
 
-    fn holds(&self, pred: &Pred, outcomes: &[Outcome]) -> Step<bool> {
+    fn holds<'p>(
+        &self,
+        pred: &'p Pred,
+        outcomes: &[Outcome],
+        mut watched: Option<&mut Checked<'p>>,
+    ) -> Step<bool> {
+        let path = match pred {
+            Pred::Applied(index) => return Ok(outcomes.get(*index).is_some_and(Outcome::applied)),
+            Pred::Exists(path)
+            | Pred::Absent(path)
+            | Pred::IsFile(path)
+            | Pred::IsDir(path)
+            | Pred::Empty(path)
+            | Pred::VersionIs(path, _) => path,
+        };
+        // The entry carries the kind. Only a version check needs the inode.
+        let found = self.locate(&path.names, |dir, name| {
+            if let Some(check) = &mut watched {
+                check.names.entry(dir).or_default().insert(name);
+            }
+        });
+        let (ino, kind) = match found {
+            Ok(target) => target,
+            Err(Halt::Fail(Error::NotFound | Error::NotDir)) => {
+                return Ok(matches!(pred, Pred::Absent(_)));
+            }
+            Err(other) => return Err(other),
+        };
+        if matches!(pred, Pred::VersionIs(..) | Pred::Empty(_))
+            && let Some(check) = watched
+        {
+            check.inodes.insert(ino);
+        }
         Ok(match pred {
-            Pred::Exists(path) => self.stat(path)?.is_some(),
-            Pred::Absent(path) => self.stat(path)?.is_none(),
-            Pred::IsFile(path) => {
-                matches!(self.stat(path)?, Some((_, inode)) if inode.kind == Kind::File)
-            }
-            Pred::IsDir(path) => {
-                matches!(self.stat(path)?, Some((_, inode)) if inode.kind == Kind::Dir)
-            }
-            Pred::Empty(path) => match self.stat(path)? {
-                Some((ino, inode)) if inode.kind == Kind::Dir => !self.has_entries(ino)?,
-                _ => false,
-            },
-            Pred::VersionIs(path, version) => {
-                matches!(self.stat(path)?, Some((_, inode)) if inode.version == *version)
-            }
-            Pred::Applied(index) => outcomes.get(*index).is_some_and(Outcome::applied),
+            Pred::Exists(_) => true,
+            Pred::Absent(_) => false,
+            Pred::IsFile(_) => kind == Kind::File,
+            Pred::IsDir(_) => kind == Kind::Dir,
+            Pred::Empty(_) => kind == Kind::Dir && !self.has_entries(ino)?,
+            Pred::VersionIs(_, version) => self.must_inode(ino)?.version == *version,
+            Pred::Applied(_) => unreachable!("handled above"),
         })
     }
 
@@ -573,7 +629,7 @@ impl Exec<'_> {
         Ok(self.delta.entry(self.base, dir, name)?)
     }
 
-    fn links(&self, ino: Ino) -> Step<Links> {
+    fn links(&self, ino: Ino) -> Step<&Links> {
         Ok(self.delta.backptrs(self.base, ino)?)
     }
 
@@ -583,36 +639,38 @@ impl Exec<'_> {
             .has_entry_outside(self.base, dir, &BTreeSet::new())?)
     }
 
+    /// Walk the names from the caller's root, reporting each lookup
+    /// before it can fail.
+    fn locate<'p>(
+        &self,
+        names: &'p [Name],
+        mut visit: impl FnMut(Ino, &'p [u8]),
+    ) -> Step<(Ino, Kind)> {
+        let mut current = (self.root, Kind::Dir);
+        for name in names {
+            if current.1 != Kind::Dir {
+                return fail(Error::NotDir);
+            }
+            visit(current.0, name);
+            let Some(entry) = self.entry(current.0, name)? else {
+                return fail(Error::NotFound);
+            };
+            current = (entry.child, entry.kind);
+        }
+        Ok(current)
+    }
+
     /// The directory that `names` leads to from the root.
     fn walk(&self, names: &[Name]) -> Step<Ino> {
-        let mut dir = self.root;
-        for name in names {
-            match self.entry(dir, name)? {
-                None => return fail(Error::NotFound),
-                Some(entry) if entry.kind == Kind::File => return fail(Error::NotDir),
-                Some(entry) => dir = entry.child,
-            }
+        match self.locate(names, |_, _| {})? {
+            (dir, Kind::Dir) => Ok(dir),
+            (_, Kind::File) => fail(Error::NotDir),
         }
-        Ok(dir)
     }
 
     fn resolve(&self, path: &Path) -> Step<(Ino, Inode)> {
-        let Some((parents, name)) = path.split_last() else {
-            return Ok((self.root, self.must_inode(self.root)?));
-        };
-        let dir = self.walk(parents)?;
-        match self.entry(dir, name)? {
-            Some(entry) => Ok((entry.child, self.must_inode(entry.child)?)),
-            None => fail(Error::NotFound),
-        }
-    }
-
-    fn stat(&self, path: &Path) -> Step<Option<(Ino, Inode)>> {
-        match self.resolve(path) {
-            Ok(found) => Ok(Some(found)),
-            Err(Halt::Fail(Error::NotFound | Error::NotDir)) => Ok(None),
-            Err(other) => Err(other),
-        }
+        let (ino, _) = self.locate(&path.names, |_, _| {})?;
+        Ok((ino, self.must_inode(ino)?))
     }
 
     fn key(&self, id: KeyId) -> Option<KeyRecord> {
@@ -932,6 +990,13 @@ impl Exec<'_> {
         } else {
             self.base.inode(ino)?
         };
+        if self
+            .checked
+            .as_ref()
+            .is_some_and(|check| check.inodes.contains(&ino))
+        {
+            self.checked = None;
+        }
         self.delta.set_inode(ino, before, after);
         Ok(())
     }
@@ -947,6 +1012,15 @@ impl Exec<'_> {
         } else {
             self.base.entry(dir, name)?
         };
+        if self.checked.as_ref().is_some_and(|check| {
+            check.inodes.contains(&dir)
+                || check
+                    .names
+                    .get(&dir)
+                    .is_some_and(|names| names.contains(name))
+        }) {
+            self.checked = None;
+        }
         self.delta.set_entry(dir, name, before, after);
         Ok(())
     }
@@ -955,7 +1029,7 @@ impl Exec<'_> {
         let before = if self.delta.links.contains_key(&ino) || self.delta.created.contains(&ino) {
             None
         } else {
-            Some(self.base.backptrs(ino)?)
+            Some(self.base.backptrs(ino)?.clone())
         };
         Ok(LinkEdit { ino, before })
     }
@@ -1112,11 +1186,8 @@ impl Exec<'_> {
             Some(entry) => {
                 let mut inode = self.must_inode(entry.child)?;
                 if inode.value != self.version {
-                    let holders: Vec<Ino> = self
-                        .links(entry.child)?
-                        .iter()
-                        .map(|(parent, _)| *parent)
-                        .collect();
+                    let holders: Vec<Ino> =
+                        crate::delta::parents(self.links(entry.child)?).collect();
                     self.free(Freed::Value(entry.child, inode.value), &holders)?;
                 }
                 inode.version = self.version;
@@ -1488,7 +1559,7 @@ impl Exec<'_> {
     }
 
     /// Every directory the changefeed routes the batch's effects by.
-    fn routed_dirs(&self) -> BTreeSet<Ino> {
+    fn routed_dirs(&self, holders: &BTreeMap<Ino, BTreeSet<Ino>>) -> BTreeSet<Ino> {
         let mut dirs: BTreeSet<Ino> = self.delta.entries.keys().copied().collect();
         for (ino, change) in &self.delta.inodes {
             if change
@@ -1499,7 +1570,7 @@ impl Exec<'_> {
                 dirs.insert(*ino);
             }
         }
-        for held in self.holders().into_values() {
+        for held in holders.values() {
             dirs.extend(held);
         }
         dirs
@@ -1507,7 +1578,10 @@ impl Exec<'_> {
 
     /// Each routed directory's chains before and after the batch, or the
     /// reads they need.
-    fn chains(&self) -> Result<BTreeMap<Ino, Chains>, BTreeSet<Read>> {
+    fn chains(
+        &self,
+        holders: &BTreeMap<Ino, BTreeSet<Ino>>,
+    ) -> Result<BTreeMap<Ino, Chains>, BTreeSet<Read>> {
         let after = After {
             delta: &self.delta,
             base: self.base,
@@ -1525,7 +1599,7 @@ impl Exec<'_> {
             }
             Ok(found)
         };
-        for dir in self.routed_dirs() {
+        for dir in self.routed_dirs(holders) {
             // A directory the batch created had no chain before it.
             let before = if self.delta.created.contains(&dir) {
                 Ok(Vec::new())
@@ -1563,12 +1637,12 @@ impl Exec<'_> {
             match self.delta.links.get(ino) {
                 Some(links) => {
                     for set in [&links.before, &links.after].into_iter().flatten() {
-                        dirs.extend(set.iter().map(|(parent, _)| *parent));
+                        dirs.extend(crate::delta::parents(set));
                     }
                 }
                 None => {
                     if let Ok(links) = self.base.backptrs(*ino) {
-                        dirs.extend(links.iter().map(|(parent, _)| *parent));
+                        dirs.extend(crate::delta::parents(links));
                     }
                 }
             }

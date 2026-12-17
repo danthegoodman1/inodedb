@@ -7,7 +7,7 @@ Four machines:
 - **Metal,** for "Devices", "Operations", "Before and after", "Group commit", "Expiring records", "Sustained puts", "Failover" and "Path resolution": a Latitude.sh `f4.metal.medium` (AMD EPYC 4564P, 16 cores and 32 threads in two L3 groups, one NUMA node, 187 GiB) on Ubuntu 24.04 with Linux 6.8, its CPU governor at `performance`. Every store sits on one Micron 7450 NVMe drive (MTFDKCC1T9TFR), which reports no volatile write cache, under XFS. FoundationDB 7.3.79 runs one process per role on the `ssd-2` engine, with single replication and its data on the same drive: coordinator, cluster controller, master, commit proxy, GRV proxy, resolver, log, storage, ratekeeper, data distributor and consistency scan. `scripts/bench/setup` prepares the machine, and `scripts/bench/run` runs the benchmarks, checks that each role holds a process of its own, and records them in `fdb-roles.txt`. Every metal table comes from one sitting of about three hours. Each backend runs in its own process: in one process, whichever backend ran second lost up to 3%. Controls after the sitting stayed within 3% of its start on stats and within 5% on puts.
 - **EC2,** for "Network storage" and "Idle states": an i7ie.6xlarge (Intel Xeon Platinum 8559C, 24 vCPUs, 192 GiB) on Ubuntu 24.04 with Linux 7.0, with a gp3 volume provisioned at gp3's maximum of 80,000 IOPS and 2,000 MiB/s. Those runs predate the lionturtle backend. Its speed varies between sittings: on the same code and kernel, two instances launched later that day ran about 15% slower across the board, and path resolution, which touches neither disk nor network, 34% slower. So compare numbers only within one sitting on one machine.
 - **A Mac** for "Footprint" and "Freeing a subtree", which measure memory and CPU, and beside metal in "Path resolution": an Apple M3 Max (16 cores, 128 GB) on macOS 26.6.
-- **A Linux desktop** with an Intel Core Ultra 9 285 (24 cores, 125 GiB) on Ubuntu 26.04 with Linux 7.0 for "Bursts on FoundationDB", "Nearby keys on FoundationDB", "Hardlink batches on FoundationDB", "Log batches on FoundationDB", "Conditional writes on FoundationDB", "Revocation", "Detaching beside many keys", "Freeing and claiming across tenants", "What FoundationDB charges small keys" and the key rows of "Footprint". The Footprint rows it shares with the Mac match byte for byte.
+- **A Linux desktop** with an Intel Core Ultra 9 285 (24 cores, 125 GiB) on Ubuntu 26.04 with Linux 7.0 for "Bursts on FoundationDB", "Nearby keys on FoundationDB", "Hardlink batches on FoundationDB", "Log batches on FoundationDB", "Conditional writes on FoundationDB", "Files at different versions on FoundationDB", "Short listings on FoundationDB", "Shared conditions on FoundationDB", "Replacing linked files on FoundationDB", "Revocation", "Detaching beside many keys", "Freeing and claiming across tenants", "What FoundationDB charges small keys" and the key rows of "Footprint". The Footprint rows it shares with the Mac match byte for byte.
 
 Every run uses a release build.
 
@@ -405,6 +405,47 @@ The baseline is `159f8d8` plus the benchmark. The other build includes the versi
 On a miss the server used to fetch the entire directory. When it exceeded the cache budget the next short listing could pay the same cost again. Now a miss here reads at most 33 names, including the one that tells the server more follow. The cache remembers the bounds it covered. Walking a whole cold directory can take more storage round trips, one per page. The large ratios apply to short listings under cache pressure.
 
 Across the seven largest mixed passes, writes ranged from 73.4 to 167.1/s before and 192.1 to 342.3/s after. The first two passes with the change saw p50 write latency of 4.72 to 4.73 ms and p99 of 19.60 to 22.66 ms. The remaining five saw p50 of 2.72 to 2.73 ms and p99 of 6.42 to 7.70 ms. With no listings, median write latency moved less than 1% and p99 rose in both controls.
+
+## Shared conditions on FoundationDB
+
+```console
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example guards -- 128 100
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example guards -- 2048 12
+```
+
+One gRPC client writes a fresh batch of 100-byte files under a shared `when`. It checks versions of separate input files created in one earlier commit. No operation touches an input. The timed interval includes building the batch and waiting for its durable response. A retry, a change to a checked inode through a hardlink or a change to a name on the path requires a fresh check.
+
+This section and the linked file measurements below compare `6292852` with both core changes using the same examples. Each cell is the median of three runs with fresh prefixes on the Linux desktop's FoundationDB 7.3.79 cluster, one process, single replication and an 8 GiB memory engine. The second pass reversed the order. Latencies cover an entire request. With at most 100 batches per case the reported p99 is the slowest sample in each run.
+
+| Puts | Checks | Puts/s before → after | Ratio | p50 ms | p99 ms |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 0 | 35,050 → 35,311 | 1.01× | 3.554 → 3.529 | 5.295 → 5.039 |
+| 128 | 1 | 34,430 → 33,525 | 0.97× | 3.645 → 3.724 | 5.311 → 5.746 |
+| 128 | 128 | 23,458 → 29,101 | 1.24× | 5.017 → 3.902 | 8.779 → 8.865 |
+| 2,048 | 0 | 61,436 → 59,880 | 0.97× | 33.486 → 34.110 | 35.108 → 36.746 |
+| 2,048 | 1 | 65,890 → 64,221 | 0.97× | 31.055 → 31.030 | 33.501 → 35.754 |
+| 2,048 | 2,048 | 3,730 → 63,791 | 17.10× | 549.041 → 31.869 | 561.140 → 36.060 |
+
+The largest case used to check 4,194,304 versions per batch. Checking 2,048 once and tracking names and inodes removes most of that work. A single ownership check offers little to save.
+
+## Replacing linked files on FoundationDB
+
+```console
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example aliases -- 64 2048 50
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example aliases -- 64 0 100
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example aliases -- 64 0 500
+```
+
+One client under a scoped key alternates replacing 64 files in one batch and checking their versions with one `stat_many` by handle. All names share one directory. The cache holds the link sets. Rates count files in each operation's own timed intervals. Replacing values still records the ancestors of every directory holding each file. Looking up handles still checks the caller's scope.
+
+| Extra names per file | Operation | Files/s before → after | Ratio | p50 ms | p99 ms |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 2,048 | Replace | 3,505 → 18,687 | 5.33× | 14.011 → 3.392 | 39.173 → 4.513 |
+| 2,048 | Stat | 39,823 → 909,131 | 22.83× | 1.543 → 0.065 | 2.100 → 0.157 |
+| 0 | Replace | 18,671 → 18,340 | 0.98× | 3.371 → 3.390 | 6.125 → 6.188 |
+| 0 | Stat | 967,536 → 569,999 | 0.59× | 0.062 → 0.113 | 0.185 → 0.250 |
+
+The short control varied considerably. At 100 rounds, two of three runs after the change saw median stats around 0.11 ms. At 500 rounds one of five baseline runs saw 0.12 ms. In five alternating pairs of 500 rounds, replacements ran at 16,907 → 16,893 files/s (p50 3.469 → 3.450 ms, p99 11.332 → 8.440 ms), and stats at 846,203 → 853,833 files/s (p50 0.065 → 0.064 ms, p99 0.205 → 0.209 ms). That repeat included the subsequent change to FoundationDB reads and an experiment with scheduling cache misses. Both operations here use warm data.
 
 ## Expiring records
 

@@ -206,7 +206,7 @@ pub trait View {
     /// Whether the directory has an entry whose name `removed` lacks.
     fn has_entry_outside(&self, dir: Ino, removed: &BTreeSet<Name>) -> Lookup<bool>;
     /// Every `(parent, name)` that links to a file.
-    fn backptrs(&self, ino: Ino) -> Lookup<BTreeSet<(Ino, Name)>>;
+    fn backptrs(&self, ino: Ino) -> Lookup<&BTreeSet<(Ino, Name)>>;
     fn value(&self, ino: Ino, version: Version) -> Lookup<Option<Bytes>>;
     fn request(&self, id: u128) -> Lookup<Option<Recorded>>;
     /// Up to `limit` of a directory's present entries in name order, from
@@ -293,7 +293,7 @@ mod tests {
         fn has_entry_outside(&self, _: Ino, _: &BTreeSet<Name>) -> Lookup<bool> {
             unreachable!()
         }
-        fn backptrs(&self, _: Ino) -> Lookup<BTreeSet<(Ino, Name)>> {
+        fn backptrs(&self, _: Ino) -> Lookup<&BTreeSet<(Ino, Name)>> {
             unreachable!()
         }
         fn value(&self, _: Ino, _: Version) -> Lookup<Option<Bytes>> {

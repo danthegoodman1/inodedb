@@ -433,6 +433,73 @@ fn cold_predicates_read_together_in_bounded_rounds() {
 }
 
 #[test]
+fn a_batch_rechecks_changed_paths_and_inodes_before_the_next_op() {
+    for cold in [false, true] {
+        let mut h = Harness::new();
+        let setup = h.ops([
+            mkdir("d"),
+            mkdir("empty"),
+            put("d/a", "1"),
+            link("d/a", "alias"),
+        ]);
+        for (guard, edit) in [
+            (version_is("d/a", setup.version), put("alias", "2")),
+            (Pred::Empty(p("empty")), put("empty/x", "x")),
+            (Pred::Absent(p("new/child")), mkdir_p("new/child")),
+            (
+                Pred::IsFile(p("d/a")),
+                rename("d", "moved", RenameFlag::Replace),
+            ),
+        ] {
+            if cold {
+                h.writer.evict_all();
+            }
+            let result = h.commit(Batch {
+                when: vec![Pred::IsDir(p("")), guard],
+                ops: vec![put("unrelated", "ok"), edit, mkdir("late"), mkdir("later")],
+                ..Batch::default()
+            });
+            assert_eq!(applied(&result), [true, true, false, false]);
+            assert_eq!(
+                &result.outcomes[2..],
+                &[Outcome::Skipped(Skip::Pred(PredSource::When(1))); 2]
+            );
+        }
+        assert!(h.fsck().is_empty(), "{:?}", h.fsck());
+    }
+}
+
+#[test]
+fn replacing_a_linked_file_reaches_each_parent_once() {
+    use inodedb_core::log::LogEntry;
+    let mut h = Harness::new();
+    h.ops([
+        mkdir("a"),
+        mkdir("b"),
+        put("a/base", "1"),
+        link("a/base", "a/other"),
+        link("a/base", "b/also"),
+        link("a/base", "b/last"),
+    ]);
+    let mut ino = |path| match h.stat(path) {
+        QueryResult::Stat { ino, .. } => ino,
+        other => panic!("{other:?}"),
+    };
+    let dirs = [ino("a"), ino("b")];
+    let file = ino("a/base");
+    h.writer.evict_all();
+    let result = h.ops([put("a/other", "2")]);
+    let log = h.storage.log_now(result.version, 1);
+    let entry = LogEntry::decode(&log[0].1).expect("log entry");
+    let effect = entry.inodes.iter().find(|e| e.ino == file).expect("file");
+    assert_eq!(effect.holders, dirs);
+    for dir in dirs {
+        assert!(entry.chains.contains_key(&dir));
+    }
+    assert!(h.fsck().is_empty(), "{:?}", h.fsck());
+}
+
+#[test]
 fn a_failed_when_applies_nothing() {
     let mut h = Harness::new();
     let owner = h.ops([put(".owner", "writer-1")]);

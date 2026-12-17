@@ -99,8 +99,24 @@ MUTANTS = [
     ),
     (
         "an op applies though the op it names was skipped",
-        [(EXEC, "Pred::Applied(index) => outcomes.get(*index).is_some_and(Outcome::applied),",
-          "Pred::Applied(index) => *index < outcomes.len(),")],
+        [(EXEC, "Pred::Applied(index) => return Ok(outcomes.get(*index).is_some_and(Outcome::applied)),",
+          "Pred::Applied(index) => return Ok(*index < outcomes.len()),")],
+    ),
+    (
+        "a shared condition overlooks an edit through a hardlink",
+        [(EXEC, "check.inodes.contains(&ino)", "false")],
+    ),
+    (
+        "a shared condition overlooks a rename on its path",
+        [(EXEC, ".is_some_and(|names| names.contains(name))", ".is_some_and(|_| false)")],
+    ),
+    (
+        "a stable condition is checked before every op",
+        [(EXEC, "Check::Passed => self.checked = watched,", "Check::Passed => self.checked = None,")],
+    ),
+    (
+        "all of a file's names belong to its first parent",
+        [(DELTA, "if first == last => 1,", "if true => 1,")],
     ),
     (
         "a pending op stalls the reads of every op that depends on it",

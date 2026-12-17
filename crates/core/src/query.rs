@@ -135,7 +135,7 @@ pub fn within(view: &dyn View, root: Ino, ino: Ino, inode: &Inode) -> Lookup<boo
     match inode.kind {
         Kind::Dir => dir_within(view, root, inode.parent),
         Kind::File => {
-            for (parent, _) in view.backptrs(ino)? {
+            for parent in crate::delta::parents(view.backptrs(ino)?) {
                 if dir_within(view, root, parent)? {
                     return Ok(true);
                 }

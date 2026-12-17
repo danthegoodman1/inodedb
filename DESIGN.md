@@ -39,7 +39,7 @@ Every directory and file is an inode with a 64-bit id. Ids are never reused. An 
 
 A directory entry maps `(parent id, name)` to a child id, the child's kind, and the version that created the entry. A name is 1 to 255 bytes, contains neither `/` nor NUL, and is neither `.` nor `..`. Listings are in byte order of names.
 
-A directory has exactly one entry naming it. A file can have many, one per hardlink, and each link also writes a back-pointer from the file to its parent directory and name, so the server can find every directory that holds a file. When a batch edits several names of the same file, it keeps the original link set and edits one working copy. The differences determine which back-pointers change, and both sets determine the directories the changefeed reaches.
+A directory has exactly one entry naming it. A file can have many, one per hardlink, and each link also writes a back-pointer from the file to its parent directory and name, so the server can find every directory that holds a file. When a batch edits several names of the same file, it keeps the original link set and edits one working copy. The differences determine which back-pointers change, and both sets determine the directories the changefeed reaches. Scope checks, freeing an old value and routing the changefeed borrow the ordered names and visit each distinct parent. If the first and last names have the same parent, it holds every name.
 
 ### Paths
 
@@ -87,7 +87,7 @@ A `Commit` carries an ordered list of ops. The writer applies them in order, eac
 - **Per-op outcomes.** An op applies when its condition holds and the op succeeds. Otherwise it is skipped: it writes nothing, its result names the predicate or error that stopped it, and the rest of the batch goes on.
 - **Cascades.** Each op sees only what the ops before it applied, so a skip can cascade. When a `Mkdir` is skipped, a later `Put` into that directory fails with `NotFound`.
 - **Conditions.** An op's condition is a list of predicates that must all hold: `Exists`, `Absent`, `IsFile`, `IsDir`, `Empty` or `VersionIs(v)` on any path under the key's root, and `Applied(i)` on an earlier op. `Applied` ties an op to another whatever the state shows.
-- **Batch conditions.** A batch's `when` predicates join every op's condition. A writer fences out stale writers with a `when` on an owner file's version, so a stale writer's batch applies nothing.
+- **Batch conditions.** A batch's `when` predicates join every op's condition. The first successful check can serve later ops in that run until an op changes a name on a checked path, a checked version or the contents of a directory checked for emptiness. This includes the first missing name of an absent path and a change through another link to a checked inode. A failed `when` skips the remaining ops at the same predicate, since none can change what it sees. A writer fences out stale writers with a `when` on an owner file's version, so a stale writer's batch applies nothing.
 - **All or nothing, on request.** With `all_or_nothing`, any skipped op makes the whole batch apply nothing. A batch whose ops must land together, such as a ClickHouse part, sets it.
 - **Atomic visibility.** Whatever a batch applies becomes visible at once, at one version. A batch that applies nothing writes nothing and takes no version.
 - **Results.** The commit version, and for each op either its handle or why it was skipped.

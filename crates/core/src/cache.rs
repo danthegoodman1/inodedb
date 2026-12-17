@@ -883,10 +883,10 @@ impl View for Cache {
         })
     }
 
-    fn backptrs(&self, ino: Ino) -> Lookup<Links> {
+    fn backptrs(&self, ino: Ino) -> Lookup<&Links> {
         self.backptrs
             .get(&ino)
-            .map(|held| held.read().clone())
+            .map(Held::read)
             .ok_or(Read::Backptrs(ino))
     }
 
@@ -1547,7 +1547,7 @@ mod tests {
         cache.apply(&delta);
         assert_eq!(
             cache.backptrs(20),
-            Ok(Links::from([(2, name("c"))])),
+            Ok(&Links::from([(2, name("c"))])),
             "links follow the rename"
         );
         assert_eq!(cache.tree_bytes(), recount(&cache));
