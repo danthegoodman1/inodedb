@@ -6,6 +6,41 @@ use inodedb_storage_conformance::conformance;
 conformance!(Fdb::new());
 conformance!(@tests Fdb::new(); a_writers_handle_reads_from_its_latest_commit);
 
+/// A standby reads 256 versions per call. One log entry may take more
+/// than a page, including the last version the reader asked for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_log_batch_finishes_every_chunk_of_its_last_version() {
+    use inodedb_storage::{MAX_VALUE, Storage, Txn};
+    use inodedb_storage_conformance::Backend;
+
+    let store = Fdb::new().fresh();
+    let mut txn = store.begin().await.expect("begin");
+    let mut expected = Vec::new();
+    for version in 1..=257 {
+        let size = match version {
+            20 | 256 => 3 * MAX_VALUE + 17,
+            42 => 0,
+            _ => 100,
+        };
+        let entry = vec![version as u8; size];
+        txn.append_log(version, &entry);
+        expected.push((version, entry));
+    }
+    txn.commit().await.expect("commit");
+    for (from, limit) in [
+        (0, 0),
+        (20, 1),
+        (1, 255),
+        (1, 256),
+        (2, 256),
+        (1, usize::MAX),
+    ] {
+        let got = store.read_log(from, limit).await.expect("log");
+        let want = expected.iter().filter(|(v, _)| *v >= from).take(limit);
+        assert!(got.iter().eq(want), "from {from}, limit {limit}");
+    }
+}
+
 /// A writer can skip read-your-writes bookkeeping only for a write-only
 /// group. The group still applies in order and conflicts with other readers.
 #[tokio::test(flavor = "multi_thread")]

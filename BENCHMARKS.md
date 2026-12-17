@@ -7,7 +7,7 @@ Four machines:
 - **Metal,** for "Devices", "Operations", "Before and after", "Group commit", "Expiring records", "Sustained puts", "Failover" and "Path resolution": a Latitude.sh `f4.metal.medium` (AMD EPYC 4564P, 16 cores and 32 threads in two L3 groups, one NUMA node, 187 GiB) on Ubuntu 24.04 with Linux 6.8, its CPU governor at `performance`. Every store sits on one Micron 7450 NVMe drive (MTFDKCC1T9TFR), which reports no volatile write cache, under XFS. FoundationDB 7.3.79 runs one process per role on the `ssd-2` engine, with single replication and its data on the same drive: coordinator, cluster controller, master, commit proxy, GRV proxy, resolver, log, storage, ratekeeper, data distributor and consistency scan. `scripts/bench/setup` prepares the machine, and `scripts/bench/run` runs the benchmarks, checks that each role holds a process of its own, and records them in `fdb-roles.txt`. Every metal table comes from one sitting of about three hours. Each backend runs in its own process: in one process, whichever backend ran second lost up to 3%. Controls after the sitting stayed within 3% of its start on stats and within 5% on puts.
 - **EC2,** for "Network storage" and "Idle states": an i7ie.6xlarge (Intel Xeon Platinum 8559C, 24 vCPUs, 192 GiB) on Ubuntu 24.04 with Linux 7.0, with a gp3 volume provisioned at gp3's maximum of 80,000 IOPS and 2,000 MiB/s. Those runs predate the lionturtle backend. Its speed varies between sittings: on the same code and kernel, two instances launched later that day ran about 15% slower across the board, and path resolution, which touches neither disk nor network, 34% slower. So compare numbers only within one sitting on one machine.
 - **A Mac** for "Footprint" and "Freeing a subtree", which measure memory and CPU, and beside metal in "Path resolution": an Apple M3 Max (16 cores, 128 GB) on macOS 26.6.
-- **A Linux desktop** with an Intel Core Ultra 9 285 (24 cores, 125 GiB) on Ubuntu 26.04 with Linux 7.0 for "Bursts on FoundationDB", "Nearby keys on FoundationDB", "Hardlink batches on FoundationDB", "Revocation", "Detaching beside many keys", "Freeing and claiming across tenants", "What FoundationDB charges small keys" and the key rows of "Footprint". The Footprint rows it shares with the Mac match byte for byte.
+- **A Linux desktop** with an Intel Core Ultra 9 285 (24 cores, 125 GiB) on Ubuntu 26.04 with Linux 7.0 for "Bursts on FoundationDB", "Nearby keys on FoundationDB", "Hardlink batches on FoundationDB", "Log batches on FoundationDB", "Revocation", "Detaching beside many keys", "Freeing and claiming across tenants", "What FoundationDB charges small keys" and the key rows of "Footprint". The Footprint rows it shares with the Mac match byte for byte.
 
 Every run uses a release build.
 
@@ -280,6 +280,40 @@ Previously each edit copied the file's current link set. A batch now keeps the o
 | 1,024 | 1 | 16,384 | Unlink | 6,237 → 74,109 | 164.204 → 13.566 |
 
 The largest gains depend on editing many names of one heavily linked file. Adding 1,024 names with 16,384 already present was 13.68× faster. The slowest link batch in each 20-batch pass took a median of 174.591 → 18.629 ms. With one edit per source file the rates stayed within 5% of the baseline.
+
+## Log batches on FoundationDB
+
+```console
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example catchup
+```
+
+A standby asks storage for 256 log entries at a time. FoundationDB's iterator starts with small pages and increases their size as the reader asks for more. For a request of 256 or more entries the backend now asks for a 256 KiB page from the first trip. The entry count still applies to whole versions across pages.
+
+On the same Linux desktop and single-process FoundationDB 7.3.79 cluster, the example commits 16,384 individual 100-byte puts through gRPC, stops the server, then reads that log through `Storage::read_log`. At each width it makes 1,024 calls in version order, returning to the start of the puts as needed. It checks every version. This measures reading the backlog from storage. Applying the entries to the standby and serving live streams from memory are outside the measurement.
+
+Each cell is the median of three runs per build against `5cdec6c` with the same example on fresh prefixes. The new build ran first in the second pair.
+
+| Entries per call | Entries/s before → after | p50 ms before → after | p99 ms before → after |
+| ---: | ---: | ---: | ---: |
+| 1 | 10,535 → 10,488 | 0.092 → 0.094 | 0.128 → 0.113 |
+| 16 | 172,525 → 168,763 | 0.091 → 0.093 | 0.108 → 0.114 |
+| 256 | 943,120 → 1,763,705 | 0.269 → 0.142 | 0.331 → 0.197 |
+
+### Small writes with both changes
+
+```console
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example ops -- 5 fdb put
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example ops -- 10 fdb put
+```
+
+The control compared the hardlink and log changes together against `47e89c1`. Each row gives the median of three runs per build, alternating which ran first and reversing that order for the longer runs. The direction of the difference at 64 clients reversed between the two sets of runs. These results show no consistent gain for continuous 100-byte creates.
+
+| Seconds per client count | Clients | Puts/s before → after | p50 ms before → after | p99 ms before → after |
+| ---: | ---: | ---: | ---: | ---: |
+| 5 | 1 | 331 → 325 | 2.769 → 2.755 | 6.437 → 7.288 |
+| 5 | 64 | 9,768 → 8,958 | 6.283 → 6.964 | 12.514 → 10.831 |
+| 10 | 1 | 343 → 342 | 2.759 → 2.758 | 5.623 → 5.965 |
+| 10 | 64 | 8,482 → 9,142 | 6.555 → 6.370 | 17.725 → 16.470 |
 
 ## Expiring records
 

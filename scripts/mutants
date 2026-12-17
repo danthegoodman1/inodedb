@@ -1491,6 +1491,23 @@ LIONTURTLE_MUTANTS = [
 # `scripts/fdb python3 scripts/mutants --fdb`.
 FDB_MUTANTS = [
     (
+        "a log read stops after the first page",
+        [(FDB, """option = current.next_range(&values);
+            iteration += 1;
+        }
+        Ok(entries)""", """option = None;
+            iteration += 1;
+        }
+        Ok(entries)""")],
+    ),
+    (
+        "a log read leaves off the last version's later chunks",
+        [(FDB, "let version = self.version_of(pair.key())?;", """if entries.len() == limit {
+                    break 'pages;
+                }
+                let version = self.version_of(pair.key())?;""")],
+    ),
+    (
         "a writer's ordinary transaction cannot read its own writes",
         [(FDB, "let Some(known) = &self.known else {",
           """if self.known.is_some() {

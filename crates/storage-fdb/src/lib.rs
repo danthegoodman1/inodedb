@@ -517,13 +517,21 @@ impl Storage for Fdb {
         from: Version,
         limit: usize,
     ) -> Result<Vec<(Version, Vec<u8>)>, StorageError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let trx = self.latest_trx()?;
         let (begin, end) = (self.log(from), self.log_end());
         let mut entries: Vec<(Version, Vec<u8>)> = Vec::new();
-        let mut option = Some(RangeOption {
-            mode: StreamingMode::Iterator,
-            ..RangeOption::from((begin.as_slice(), end.as_slice()))
-        });
+        let mut range = RangeOption::from((begin.as_slice(), end.as_slice()));
+        // A standby asks for 256 entries at once. Start with a full page
+        // for a request that large, leaving smaller reads on the iterator.
+        // A byte target allows one entry to span many rows.
+        if limit >= 256 {
+            range.mode = StreamingMode::WantAll;
+            range.target_bytes = 256 * 1024;
+        }
+        let mut option = Some(range);
         let mut iteration = 1;
         // Chunks arrive in order, each entry's together.
         'pages: while let Some(current) = option {
