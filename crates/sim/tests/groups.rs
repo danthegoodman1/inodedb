@@ -704,6 +704,33 @@ fn queued_batches_that_miss_the_cache_read_together() {
     );
 }
 
+/// A restarted writer knows the parent but none of these new names.
+/// Everything submitted before the first drain shares a read and a commit.
+#[test]
+fn cold_names_in_one_burst_share_the_first_read_and_commit() {
+    let storage = Memory::new();
+    let mut first = Driver::new(storage.clone(), Config::default(), 1);
+    first.submit([mkdir("d")]);
+    first.settle(true, CommitOutcome::Committed);
+    let mut d = Driver::new(storage, Config::default(), 2);
+    d.ino("");
+    d.ino("d");
+    let tokens: Vec<_> = (0..16)
+        .map(|i| d.queue(vec![put(&format!("d/f{i}"), "v")]))
+        .collect();
+    let before = d.reads;
+    d.pump();
+    assert_eq!(d.reads - before, 1);
+    assert_eq!(d.commits.len(), 1);
+    assert!(tokens.iter().all(|token| !d.answers.contains_key(token)));
+    d.settle(true, CommitOutcome::Committed);
+    for token in tokens {
+        assert!(d.committed(token).committed);
+    }
+    assert!(d.commits.is_empty());
+    assert!(d.fsck().is_empty(), "{:?}", d.fsck());
+}
+
 /// A single queued op can ask for a full round of reads, alongside the
 /// reads the batch at the front already needs.
 #[test]
@@ -721,8 +748,9 @@ fn queued_predicates_share_one_read_limit() {
             .collect(),
         ..mkdir("checked")
     }]);
-    // Read d, then ask for d/f and the queued op's cold names together.
-    for count in [1, 1024] {
+    // The first round finds d and 1,023 cold names. The second gets
+    // d/f and the queued op's last name.
+    for count in [1024, 2] {
         let actions = d.writer.drain();
         let [Action::Read { id, reads }] = actions.as_slice() else {
             panic!("expected one round of reads");

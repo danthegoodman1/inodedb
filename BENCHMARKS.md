@@ -7,7 +7,7 @@ Four machines:
 - **Metal,** for "Devices", "Operations", "Before and after", "Group commit", "Expiring records", "Sustained puts", "Failover" and "Path resolution": a Latitude.sh `f4.metal.medium` (AMD EPYC 4564P, 16 cores and 32 threads in two L3 groups, one NUMA node, 187 GiB) on Ubuntu 24.04 with Linux 6.8, its CPU governor at `performance`. Every store sits on one Micron 7450 NVMe drive (MTFDKCC1T9TFR), which reports no volatile write cache, under XFS. FoundationDB 7.3.79 runs one process per role on the `ssd-2` engine, with single replication and its data on the same drive: coordinator, cluster controller, master, commit proxy, GRV proxy, resolver, log, storage, ratekeeper, data distributor and consistency scan. `scripts/bench/setup` prepares the machine, and `scripts/bench/run` runs the benchmarks, checks that each role holds a process of its own, and records them in `fdb-roles.txt`. Every metal table comes from one sitting of about three hours. Each backend runs in its own process: in one process, whichever backend ran second lost up to 3%. Controls after the sitting stayed within 3% of its start on stats and within 5% on puts.
 - **EC2,** for "Network storage" and "Idle states": an i7ie.6xlarge (Intel Xeon Platinum 8559C, 24 vCPUs, 192 GiB) on Ubuntu 24.04 with Linux 7.0, with a gp3 volume provisioned at gp3's maximum of 80,000 IOPS and 2,000 MiB/s. Those runs predate the lionturtle backend. Its speed varies between sittings: on the same code and kernel, two instances launched later that day ran about 15% slower across the board, and path resolution, which touches neither disk nor network, 34% slower. So compare numbers only within one sitting on one machine.
 - **A Mac** for "Footprint" and "Freeing a subtree", which measure memory and CPU, and beside metal in "Path resolution": an Apple M3 Max (16 cores, 128 GB) on macOS 26.6.
-- **A Linux desktop** with an Intel Core Ultra 9 285 (24 cores, 125 GiB) on Ubuntu 26.04 with Linux 7.0 for "Bursts on FoundationDB", "Nearby keys on FoundationDB", "Hardlink batches on FoundationDB", "Log batches on FoundationDB", "Conditional writes on FoundationDB", "Files at different versions on FoundationDB", "Short listings on FoundationDB", "Shared conditions on FoundationDB", "Replacing linked files on FoundationDB", "Old values on FoundationDB", "Interleaved directories on FoundationDB", "Revocation", "Detaching beside many keys", "Freeing and claiming across tenants", "What FoundationDB charges small keys" and the key rows of "Footprint". The Footprint rows it shares with the Mac match byte for byte.
+- **A Linux desktop** with an Intel Core Ultra 9 285 (24 cores, 125 GiB) on Ubuntu 26.04 with Linux 7.0 for "Bursts on FoundationDB", "Nearby keys on FoundationDB", "Hardlink batches on FoundationDB", "Log batches on FoundationDB", "Conditional writes on FoundationDB", "Files at different versions on FoundationDB", "Short listings on FoundationDB", "Shared conditions on FoundationDB", "Replacing linked files on FoundationDB", "Old values on FoundationDB", "Interleaved directories on FoundationDB", "Cold bursts on FoundationDB", "Revocation", "Detaching beside many keys", "Freeing and claiming across tenants", "What FoundationDB charges small keys" and the key rows of "Footprint". The Footprint rows it shares with the Mac match byte for byte.
 
 Every run uses a release build.
 
@@ -505,6 +505,32 @@ A second comparison widened the step from four to eight, the setting used in the
 | 3 | List | 214,932 → 208,096 | 0.97× | 4.645 → 4.798 | 5.141 → 5.272 |
 
 With three old values and eight interleaved directories the page can find only about eight requested values in 256 rows. This costs one speculative read before falling back. Even without old values there was a slow run at a step of eight, with snapshot p99 at 13.558 ms.
+
+## Cold bursts on FoundationDB
+
+```console
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example bursts -- 3 2 cold
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example bursts -- 3 4 cold
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example bursts -- 4 16 cold
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example bursts -- 4 16
+```
+
+As in “Bursts on FoundationDB”, a single connection submits all requests together and waits for the last response. A cold run restarts with preload off and warms just the root and parent directory. Every new name requires a lookup. The writer now gathers misses from other submissions at dispatch, so the first round can include every batch already queued within the existing bounds. It adds no timer and never holds a ready group for another round of reads.
+
+Medians of three pairs per case on the Linux desktop's single-process FoundationDB 7.3.79 cluster, with fresh prefixes and the second pair reversed. The two- and four-request runs pinned the benchmark to CPUs 0–7 with the cluster otherwise idle. The first response is the minimum elapsed time in a burst, measured from the same start as every other response. The earlier 16-request runs used the default CPU affinity and predate this extra measurement. Each comparison includes the two core changes in `2bcbcbb` and the parallel FoundationDB pages on both sides. For bursts below 16, the two builds used step limits of four and eight respectively. These requests have too few gets to use a range.
+
+| Requests × puts | Files/s before → after | Batches/txn | p50 ms | p99 ms | First p50 ms | First p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Cold, 1 × 1 | 343 → 345 | 1.00 → 1.00 | 2.826 → 2.826 | 4.612 → 4.368 | 2.826 → 2.826 | 4.612 → 4.368 |
+| Cold, 2 × 1 | 354 → 631 | 1.00 → 1.84 | 5.347 → 2.852 | 7.360 → 5.600 | 2.859 → 2.845 | 4.724 → 4.338 |
+| Cold, 1 × 2 | 685 → 687 | 1.00 → 1.00 | 2.832 → 2.836 | 4.554 → 4.554 | 2.832 → 2.836 | 4.554 → 4.554 |
+| Cold, 4 × 1 | 697 → 1,009 | 2.00 → 2.96 | 5.580 → 2.941 | 7.873 → 6.579 | 2.874 → 2.914 | 4.596 → 4.574 |
+| Cold, 16 × 1 | 2,588 → 2,601 | 8.00 → 8.00 | 5.978 → 5.918 | 8.617 → 8.259 | — | — |
+| Warm, 16 × 1 | 4,723 → 4,709 | 15.76 → 15.74 | 3.245 → 3.252 | 5.755 → 5.861 | — | — |
+
+How many callers gain depends on how many submissions have reached the writer. With sixteen cold requests, the first read typically left before all sixteen arrived, and the burst still took two commits. A separate experiment held a ready group for one more round of name lookups. That raised throughput from 2,591 to 4,584 files/s but increased first-response p50 from 2.955 to 3.301 ms and p99 from 5.285 to 5.502 ms. The writer keeps sending ready groups immediately.
+
+In a separate control, `ops 7 fdb put` on `6292852` and the build with the shared conditions, linked file lookups and parallel pages gave 336 → 336 puts/s at one client (p50 2.763 → 2.762 ms, p99 6.680 → 6.335 ms) and 8,731 → 8,694 at 64 clients (p50 7.006 → 7.007 ms, p99 13.408 → 13.045 ms). Those runs preceded the wider steps and cold burst change.
 
 ## Expiring records
 

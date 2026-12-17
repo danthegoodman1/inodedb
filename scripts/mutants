@@ -1184,6 +1184,12 @@ MUTANTS = [
         [(STANDBY, "Err(Denied::Unknown) => Answer::NotWriter {\n                address: self.address(),\n            },", "")],
     ),
     (
+        "the first cold batch reads before its burst is drained",
+        [(WRITER, "self.blocked = Some(Blocked::Pending(reads));", """let reads = self.read_ahead(reads);
+                    let id = self.issue_read(reads, Purpose::Batch);
+                    self.blocked = Some(Blocked::Reading(id));""")],
+    ),
+    (
         "batches queued behind a miss read one at a time",
         [(WRITER, "let reads = self.read_ahead(reads);", "")],
     ),

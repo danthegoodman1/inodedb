@@ -502,6 +502,7 @@ Scope:
 - S4AM Borrow the file's link set and visit distinct parents for handle checks, freeing values and routing the changefeed. Measure replacements and reads on FoundationDB.
 - S4AN Use the first FoundationDB page to size parallel follow-up reads when old values fill the page.
 - S4AO Read across small gaps in increasing keys on FoundationDB. Check interleaved directories, descending keys and sparse controls.
+- S4AP Include batches queued before dispatch in the first round of cold reads, within the existing read and op limits. Check the latency of the first answer as well as all answers.
 
 Out of scope:
 - Merging cold reads across queries: with read versions reused, each FoundationDB round costs one trip, and merging would trade query latency for fewer transactions.
@@ -594,6 +595,7 @@ Status ledger:
 | Complete | Work | S4AM, linked files | `View::backptrs` lends the ordered set and `delta::parents` visits each parent once. On FoundationDB against `6292852`, `tests/examples/aliases.rs` measured 5.33× for replacements and 22.83× for scoped handle stats of files with 2,048 extra names in one directory (`BENCHMARKS.md`, “Replacing linked files on FoundationDB”). `ops::replacing_a_linked_file_reaches_each_parent_once`, `delta::link_parents_are_distinct_and_complete` and a planted bug check files in multiple directories. |
 | Complete | Work | S4AN, old values | `Fdb::read_run` uses the number of gets answered on the first page to split the remaining gets across one round of bounded pages. With one older value per file `tests/examples/versions.rs` measured 6.02× for direct reads and 2.16× for gRPC listings on FoundationDB against `2bcbcbb` (`BENCHMARKS.md`, “Old values on FoundationDB”). `fdb::short_follow_up_pages_keep_order_and_finish_every_get` and two planted bugs check ordering and fallback. |
 | Complete | Work | S4AO, interleaved files | The range matcher tolerates small forward steps. With writes alternating between two directories, `tests/examples/versions.rs` measured 11.09× for direct reads and 2.79× for gRPC listings against the change for old values alone (`BENCHMARKS.md`, “Interleaved directories on FoundationDB”). `fdb::interleaved_gets_skip_other_files_and_stop_at_a_reversal` and a planted bug check the direction of the run. |
+| Complete | Work | S4AP, cold bursts | `Writer::drain` collects other queued misses when dispatching a batch read. Against the prior scheduling, `tests/examples/bursts.rs` measured 354 → 631 puts/s in pairs on FoundationDB and first-response p50 of 2.859 → 2.845 ms. Sixteen cold puts still took two commits over gRPC (`BENCHMARKS.md`, “Cold bursts on FoundationDB”). `groups::cold_names_in_one_burst_share_the_first_read_and_commit`, `groups::queued_predicates_share_one_read_limit` and a planted bug check the shared first read, commit and limit. With S4AL through S4AP, 607 workspace tests with RocksDB, 28 storage tests and 58 API tests on FoundationDB and clippy passed. |
 
 ## Phase S5: Releases
 
