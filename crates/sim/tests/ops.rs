@@ -360,6 +360,79 @@ fn skips_cascade_through_state_and_applied() {
 }
 
 #[test]
+fn cold_puts_linked_by_applied_read_together() {
+    let mut h = Harness::new();
+    h.ops([mkdir("d")]);
+    for (mode, value, limit) in [(PutMode::Create, "first", 4), (PutMode::Replace, "last", 6)] {
+        h.writer.evict_all();
+        let before = h.reads;
+        let result = h.ops((0..512).map(|i| {
+            let op = put_mode(&format!("d/f{i}"), value, mode);
+            if i == 0 {
+                op
+            } else {
+                op.when(Pred::Applied(i - 1))
+            }
+        }));
+        let rounds = h.reads - before;
+        assert!(rounds <= limit, "{mode:?} took {rounds} reads");
+        assert!(result.committed && result.outcomes.iter().all(Outcome::applied));
+        assert_eq!(result.outcomes.len(), 512);
+        let (_, read) = h.query(Query::Read {
+            target: Target::Path(p("d/f511")),
+            version: None,
+        });
+        assert!(matches!(read, QueryResult::Read { value: found, .. } if found == value));
+    }
+    assert!(h.fsck().is_empty(), "{:?}", h.fsck());
+}
+
+#[test]
+fn cold_predicates_read_together_in_bounded_rounds() {
+    use inodedb_core::exec::{self, Input};
+
+    let mut h = Harness::new();
+    h.ops((0..1025).map(|i| put(&format!("f{i}"), "data")));
+    let checks = || {
+        (0..1025)
+            .map(|i| Pred::IsFile(p(&format!("f{i}"))))
+            .collect()
+    };
+    for batch in [
+        Batch {
+            when: checks(),
+            ops: vec![mkdir("published"), mkdir("more")],
+            ..Batch::default()
+        },
+        Batch {
+            ops: vec![OpSpec {
+                cond: checks(),
+                ..put("manifest", "ready")
+            }],
+            ..Batch::default()
+        },
+    ] {
+        h.writer.evict_all();
+        let input = Input {
+            batch: &batch,
+            root: h.root,
+            now: h.now,
+            version: h.writer.version() + 1,
+            next_ino: h.writer.head().next_ino,
+            ahead: false,
+        };
+        let reads = exec::execute(input, h.writer.cache()).expect_err("cold names");
+        assert_eq!(reads.len(), 1024);
+        let before = h.reads;
+        let result = h.commit(batch);
+        let rounds = h.reads - before;
+        assert!(rounds <= 8, "{rounds} rounds");
+        assert!(result.committed && result.outcomes.iter().all(Outcome::applied));
+    }
+    assert!(h.fsck().is_empty(), "{:?}", h.fsck());
+}
+
+#[test]
 fn a_failed_when_applies_nothing() {
     let mut h = Harness::new();
     let owner = h.ops([put(".owner", "writer-1")]);

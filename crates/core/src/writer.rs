@@ -1617,6 +1617,10 @@ impl Writer {
             for read in needs {
                 if wanted.insert(read.clone()) {
                     reads.push(read);
+                    // A single condition can fill the rest of the round.
+                    if wanted.len() == exec::MAX_READS {
+                        break;
+                    }
                 }
             }
         }

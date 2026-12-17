@@ -68,6 +68,18 @@ impl From<Read> for Halt {
 
 type Step<T> = Result<T, Halt>;
 
+enum Check {
+    Passed,
+    Failed(usize),
+    Pending,
+}
+
+/// Which part of an op is waiting for reads.
+enum Pending {
+    When,
+    Op,
+}
+
 fn fail<T>(error: Error) -> Step<T> {
     Err(Halt::Fail(error))
 }
@@ -110,14 +122,14 @@ pub fn execute(input: Input<'_>, base: &dyn View) -> Result<Executed, Vec<Read>>
     let mut needs = BTreeSet::new();
     let mut first_skip = None;
     for (index, spec) in batch.ops.iter().enumerate() {
-        let outcome = match exec.run(spec, &batch.when, &outcomes) {
+        let outcome = match exec.run(spec, &batch.when, &outcomes, &mut needs) {
             Ok(outcome) => outcome,
-            Err(read) => {
-                if needs.len() < MAX_READS {
-                    needs.insert(read);
-                }
-                Outcome::Skipped(Skip::Aborted)
-            }
+            // Every following op would stop at the same batch condition.
+            Err(Pending::When) => break,
+            Err(Pending::Op) if needs.len() == MAX_READS => break,
+            // This pass can only return reads. Let dependent ops discover
+            // their misses too. A fresh pass decides what actually applies.
+            Err(Pending::Op) => Outcome::Applied { ino: None },
         };
         if !outcome.applied() && first_skip.is_none() && needs.is_empty() {
             first_skip = Some(index);
@@ -449,30 +461,56 @@ fn chain_until(view: &dyn View, dir: Ino, tops: &BTreeMap<Ino, &[Ino]>) -> Looku
 }
 
 impl Exec<'_> {
-    fn run(&mut self, spec: &OpSpec, when: &[Pred], outcomes: &[Outcome]) -> Result<Outcome, Read> {
-        let preds = when
-            .iter()
-            .enumerate()
-            .map(|(index, pred)| (PredSource::When(index), pred))
-            .chain(
-                spec.cond
-                    .iter()
-                    .enumerate()
-                    .map(|(index, pred)| (PredSource::Cond(index), pred)),
-            );
-        for (source, pred) in preds {
-            match self.holds(pred, outcomes) {
-                Ok(true) => {}
-                Ok(false) => return Ok(Outcome::Skipped(Skip::Pred(source))),
-                Err(Halt::Need(read)) => return Err(read),
-                Err(Halt::Fail(_)) => return Ok(Outcome::Skipped(Skip::Pred(source))),
-            }
+    fn run(
+        &mut self,
+        spec: &OpSpec,
+        when: &[Pred],
+        outcomes: &[Outcome],
+        needs: &mut BTreeSet<Read>,
+    ) -> Result<Outcome, Pending> {
+        match self.check(when, outcomes, needs) {
+            Check::Passed => {}
+            Check::Failed(i) => return Ok(Outcome::Skipped(Skip::Pred(PredSource::When(i)))),
+            Check::Pending => return Err(Pending::When),
+        }
+        match self.check(&spec.cond, outcomes, needs) {
+            Check::Passed => {}
+            Check::Failed(i) => return Ok(Outcome::Skipped(Skip::Pred(PredSource::Cond(i)))),
+            Check::Pending => return Err(Pending::Op),
         }
         match self.apply(&spec.op) {
             Ok(ino) => Ok(Outcome::Applied { ino }),
             Err(Halt::Fail(error)) => Ok(Outcome::Skipped(Skip::Error(error))),
-            Err(Halt::Need(read)) => Err(read),
+            Err(Halt::Need(read)) => {
+                needs.insert(read);
+                Err(Pending::Op)
+            }
         }
+    }
+
+    /// Gather misses up to the first known failure. A later failure
+    /// cannot be reported until we know whether earlier predicates hold.
+    fn check(&self, preds: &[Pred], outcomes: &[Outcome], needs: &mut BTreeSet<Read>) -> Check {
+        let mut result = Check::Passed;
+        for (index, pred) in preds.iter().enumerate() {
+            match self.holds(pred, outcomes) {
+                Ok(true) => {}
+                Ok(false) | Err(Halt::Fail(_)) => {
+                    if matches!(result, Check::Passed) {
+                        return Check::Failed(index);
+                    }
+                    break;
+                }
+                Err(Halt::Need(read)) => {
+                    needs.insert(read);
+                    result = Check::Pending;
+                    if needs.len() == MAX_READS {
+                        break;
+                    }
+                }
+            }
+        }
+        result
     }
 
     fn holds(&self, pred: &Pred, outcomes: &[Outcome]) -> Step<bool> {

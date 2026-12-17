@@ -103,6 +103,20 @@ MUTANTS = [
           "Pred::Applied(index) => *index < outcomes.len(),")],
     ),
     (
+        "a pending op stalls the reads of every op that depends on it",
+        [(EXEC, "Err(Pending::Op) => Outcome::Applied { ino: None },",
+          "Err(Pending::Op) => Outcome::Skipped(Skip::Aborted),")],
+    ),
+    (
+        "a condition reads one predicate per round",
+        [(EXEC, "result = Check::Pending; if needs.len() == MAX_READS {",
+          "result = Check::Pending; if !needs.is_empty() {")],
+    ),
+    (
+        "a condition blames its last predicate for an earlier failure",
+        [(EXEC, "return Check::Failed(index);", "return Check::Failed(preds.len() - 1);")],
+    ),
+    (
         "an all-or-nothing batch applies part of itself",
         [(EXEC, "if batch.all_or_nothing\n        && let Some(skipped) = first_skip\n    {",
           "if false\n        && let Some(skipped) = first_skip\n    {")],
@@ -1140,6 +1154,10 @@ MUTANTS = [
     (
         "batches queued behind a miss read one at a time",
         [(WRITER, "let reads = self.read_ahead(reads);", "")],
+    ),
+    (
+        "a queued condition overfills a round of reads",
+        [(WRITER, "if wanted.len() == exec::MAX_READS { break; }", "")],
     ),
     (
         "reading ahead runs the whole queue every round",

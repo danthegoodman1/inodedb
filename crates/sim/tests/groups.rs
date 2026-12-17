@@ -704,6 +704,40 @@ fn queued_batches_that_miss_the_cache_read_together() {
     );
 }
 
+/// A single queued op can ask for a full round of reads, alongside the
+/// reads the batch at the front already needs.
+#[test]
+fn queued_predicates_share_one_read_limit() {
+    use inodedb_core::ops::Pred;
+
+    let mut d = Driver::new(Memory::new(), Config::default(), 1);
+    d.submit([mkdir("d")]);
+    d.settle(true, CommitOutcome::Committed);
+    d.writer.evict_all();
+    let front = d.queue(vec![put("d/f", "v")]);
+    let behind = d.queue(vec![OpSpec {
+        cond: (0..1024)
+            .map(|i| Pred::Absent(p(&format!("f{i}"))))
+            .collect(),
+        ..mkdir("checked")
+    }]);
+    // Read d, then ask for d/f and the queued op's cold names together.
+    for count in [1, 1024] {
+        let actions = d.writer.drain();
+        let [Action::Read { id, reads }] = actions.as_slice() else {
+            panic!("expected one round of reads");
+        };
+        assert_eq!(reads.len(), count + 1, "the head accompanies each round");
+        d.writer.read_done(*id, d.storage.read_now(reads));
+    }
+    d.pump();
+    while !d.commits.is_empty() {
+        d.settle(true, CommitOutcome::Committed);
+    }
+    assert!(d.committed(front).committed && d.committed(behind).committed);
+    assert!(d.fsck().is_empty(), "{:?}", d.fsck());
+}
+
 /// Running ahead of a batch that waits on reads costs each round a bounded
 /// number of ops, however much cached work queues behind it.
 #[test]

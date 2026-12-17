@@ -7,7 +7,7 @@ Four machines:
 - **Metal,** for "Devices", "Operations", "Before and after", "Group commit", "Expiring records", "Sustained puts", "Failover" and "Path resolution": a Latitude.sh `f4.metal.medium` (AMD EPYC 4564P, 16 cores and 32 threads in two L3 groups, one NUMA node, 187 GiB) on Ubuntu 24.04 with Linux 6.8, its CPU governor at `performance`. Every store sits on one Micron 7450 NVMe drive (MTFDKCC1T9TFR), which reports no volatile write cache, under XFS. FoundationDB 7.3.79 runs one process per role on the `ssd-2` engine, with single replication and its data on the same drive: coordinator, cluster controller, master, commit proxy, GRV proxy, resolver, log, storage, ratekeeper, data distributor and consistency scan. `scripts/bench/setup` prepares the machine, and `scripts/bench/run` runs the benchmarks, checks that each role holds a process of its own, and records them in `fdb-roles.txt`. Every metal table comes from one sitting of about three hours. Each backend runs in its own process: in one process, whichever backend ran second lost up to 3%. Controls after the sitting stayed within 3% of its start on stats and within 5% on puts.
 - **EC2,** for "Network storage" and "Idle states": an i7ie.6xlarge (Intel Xeon Platinum 8559C, 24 vCPUs, 192 GiB) on Ubuntu 24.04 with Linux 7.0, with a gp3 volume provisioned at gp3's maximum of 80,000 IOPS and 2,000 MiB/s. Those runs predate the lionturtle backend. Its speed varies between sittings: on the same code and kernel, two instances launched later that day ran about 15% slower across the board, and path resolution, which touches neither disk nor network, 34% slower. So compare numbers only within one sitting on one machine.
 - **A Mac** for "Footprint" and "Freeing a subtree", which measure memory and CPU, and beside metal in "Path resolution": an Apple M3 Max (16 cores, 128 GB) on macOS 26.6.
-- **A Linux desktop** with an Intel Core Ultra 9 285 (24 cores, 125 GiB) on Ubuntu 26.04 with Linux 7.0 for "Bursts on FoundationDB", "Nearby keys on FoundationDB", "Hardlink batches on FoundationDB", "Log batches on FoundationDB", "Revocation", "Detaching beside many keys", "Freeing and claiming across tenants", "What FoundationDB charges small keys" and the key rows of "Footprint". The Footprint rows it shares with the Mac match byte for byte.
+- **A Linux desktop** with an Intel Core Ultra 9 285 (24 cores, 125 GiB) on Ubuntu 26.04 with Linux 7.0 for "Bursts on FoundationDB", "Nearby keys on FoundationDB", "Hardlink batches on FoundationDB", "Log batches on FoundationDB", "Conditional writes on FoundationDB", "Revocation", "Detaching beside many keys", "Freeing and claiming across tenants", "What FoundationDB charges small keys" and the key rows of "Footprint". The Footprint rows it shares with the Mac match byte for byte.
 
 Every run uses a release build.
 
@@ -314,6 +314,47 @@ The control compared the hardlink and log changes together against `47e89c1`. Ea
 | 5 | 64 | 9,768 → 8,958 | 6.283 → 6.964 | 12.514 → 10.831 |
 | 10 | 1 | 343 → 342 | 2.759 → 2.758 | 5.623 → 5.965 |
 | 10 | 64 | 8,482 → 9,142 | 6.555 → 6.370 | 17.725 → 16.470 |
+
+## Conditional writes on FoundationDB
+
+```console
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example puts -- 512 100
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example puts -- 512 50 chain
+```
+
+One gRPC client writes 512 files of 100 bytes in one commit, replaces them in another, then writes a single manifest if all 512 paths are files. Each commit in a pass uses a different directory. The server restarts without preload between passes. The warm control creates each directory immediately before timing the puts into it. With `chain`, each put after the first requires its predecessor to have applied. The manifest always uses `IsFile` checks.
+
+On the Linux desktop with single-process FoundationDB 7.3.79, single replication and an 8 GiB memory engine, each cell is the median of three runs per build, against `b44fe67` with the same example. The order reverses on the second pair. Runs use fresh prefixes and six seconds of idle time before each command. Rates count puts. Latency runs from building a batch through its reply. The manifest row uses the first command. With 50 or 100 samples per pass the reported p99 is the slowest batch.
+
+| Workload | Puts/s before → after | Ratio | Batch p50 ms before → after | Batch p99 ms before → after |
+| --- | ---: | ---: | ---: | ---: |
+| Cold creates in a chain | 4,102 → 53,281 | 12.99× | 120.505 → 8.901 | 248.601 → 12.808 |
+| Cold replacements in a chain | 1,815 → 48,206 | 26.56× | 278.512 → 10.193 | 315.208 → 13.587 |
+| One manifest after 512 file checks | 10.2 → 243.9 | 23.91× | 92.316 → 4.044 | 259.360 → 5.867 |
+| Cold independent creates | 56,995 → 55,214 | 0.97× | 8.680 → 9.214 | 12.394 → 19.169 |
+| Cold independent replacements | 48,556 → 47,843 | 0.99× | 10.110 → 10.262 | 16.162 → 14.063 |
+| Warm creates in a chain | 60,183 → 58,457 | 0.97× | 8.406 → 8.608 | 12.484 → 10.749 |
+| Warm independent creates | 59,700 → 61,168 | 1.02× | 8.386 → 8.168 | 13.188 → 11.229 |
+
+The shared core used to treat an op waiting on a read as skipped, hiding the misses of dependent ops. A list of predicates stopped at its first miss too. The writer now collects misses across both before retrying the batch. In the simulator, 512 cold creates in a chain took 515 → 4 rounds of reads and replacements took 1,539 → 6. One manifest with 512 checks took 1,028 → 6. A failing condition can cause extra reads for work the writer eventually skips. The ops in a batch share a limit of 1,024 reads with queued work.
+
+### Independent puts and run order
+
+```console
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example ops -- 5 fdb put
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example ops -- 10 fdb put
+```
+
+Continuous, independent creates of 100-byte files, three passes per build, alternating which ran first. The five-second runs preceded the final cap on reads of queued conditions. The ten-second runs included the cap and reversed the order. One five-second pass with the change reached only 4,569 puts/s at 64 clients with p99 of 58.520 ms. The three longer passes reached 9,169 to 9,365 puts/s. Neither test shows a large gain for ordinary individual writes.
+
+| Seconds per client count | Clients | Puts/s before → after | p50 ms before → after | p99 ms before → after |
+| ---: | ---: | ---: | ---: | ---: |
+| 5 | 1 | 337 → 319 | 2.758 → 2.774 | 8.549 → 9.656 |
+| 5 | 64 | 9,756 → 8,948 | 6.308 → 6.930 | 9.896 → 11.909 |
+| 10 | 1 | 338 → 350 | 2.759 → 2.766 | 8.213 → 5.278 |
+| 10 | 64 | 9,212 → 9,230 | 6.353 → 6.357 | 16.207 → 14.829 |
+
+Shorter batch trials took 30 samples with `chain` and 20 without. Running them before the five-second controls gave 14.1× for chained creates and 25.8× for chained replacements. Running them two seconds after the ten-second controls gave 8.7× and 24.4×. Independent replacements went from 45,829 to 51,106 puts/s in the first series and from 45,161 to 34,664 in the second. The isolated runs above separate the batch trials from the continuous load.
 
 ## Expiring records
 
