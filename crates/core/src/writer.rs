@@ -2259,10 +2259,18 @@ impl Writer {
         {
             return Vec::new();
         }
+        // A ready group can go out before drain dispatches the next
+        // batch's read. Protect its request record from the first miss,
+        // just as we do while the read is in flight.
+        let pending = match &self.blocked {
+            Some(Blocked::Pending(reads)) => reads.as_slice(),
+            _ => &[],
+        };
         let fetching: BTreeSet<u128> = self
             .reads
             .values()
             .flat_map(|outstanding| &outstanding.reads)
+            .chain(pending)
             .filter_map(|read| match read {
                 Read::Request(id) => Some(*id),
                 _ => None,

@@ -215,6 +215,10 @@ MUTANTS = [
           "let outcome = if head.as_deref().map(Head::decode).and_then(Result::ok).is_some_and(|head| head.version == sending.head.version) {")],
     ),
     (
+        "expiry deletes a record before its pending read goes out",
+        [(WRITER, ".chain(pending)", "")],
+    ),
+    (
         "request records never expire",
         [(WRITER, ".take_while(|(at, _)| *at <= self.now)", ".take_while(|_| false)")],
     ),

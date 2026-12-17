@@ -562,6 +562,50 @@ fn h_ino(h: &mut Harness, path: &str) -> Option<u64> {
     }
 }
 
+/// A retry is waiting for its record when a group already ready to go
+/// selects expired records. The read has yet to leave the writer.
+#[test]
+fn expiry_spares_a_request_read_waiting_for_dispatch() {
+    let config = Config {
+        request_ttl: 100,
+        ..Config::default()
+    };
+    let mut d = Driver::new(Memory::new(), config, 1);
+    let batch = Batch {
+        ops: vec![put("file", "value")],
+        request_id: 94,
+        ..Batch::default()
+    };
+    let first = d.submit_batch(batch.clone());
+    d.settle(true, CommitOutcome::Committed);
+    let original = d.committed(first);
+    d.writer.set_now(1_101);
+    let ready = d.queue(vec![mkdir("ready")]);
+    let retry = d.submit_batch(batch.clone());
+    let writes = d.settle(true, CommitOutcome::Committed);
+    assert!(d.committed(ready).committed);
+    assert_eq!(d.committed(retry), original);
+    assert!(
+        !writes
+            .writes
+            .iter()
+            .any(|write| matches!(write, KvWrite::Clear(key) if *key == keys::request(94, 0)))
+    );
+    assert!(records(&d.storage).contains_key(&94));
+    // Once the read finishes a later group can expire the old record.
+    d.submit([mkdir("later")]);
+    d.settle(true, CommitOutcome::Committed);
+    assert!(!records(&d.storage).contains_key(&94));
+    let fresh = d.submit_batch(batch.clone());
+    d.settle(true, CommitOutcome::Committed);
+    let fresh = d.committed(fresh);
+    assert!(fresh.version > original.version);
+    let again = d.submit_batch(batch);
+    assert_eq!(d.committed(again), fresh);
+    assert!(d.commits.is_empty());
+    assert!(d.fsck().is_empty(), "{:?}", d.fsck());
+}
+
 /// Deletions of expired records come before the group's writes. A group
 /// that fails puts its deletions back, and a retry run in the meantime may
 /// join the group that deletes its old record; its new record stays.

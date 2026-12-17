@@ -128,3 +128,17 @@ fn seed_6959() {
 fn seed_9832() {
     passes(9832);
 }
+
+/// Expiry deleted a retry's record after the writer missed it but before
+/// it sent the read. The missing result outlived a new commit of that
+/// request and a later retry committed it a second time.
+#[test]
+fn seed_16810404575340057643() {
+    passes(16810404575340057643);
+}
+
+/// A second instance of the same expiry race.
+#[test]
+fn seed_16810404575340070610() {
+    passes(16810404575340070610);
+}
