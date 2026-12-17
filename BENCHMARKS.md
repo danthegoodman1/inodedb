@@ -7,7 +7,7 @@ Four machines:
 - **Metal,** for "Devices", "Operations", "Before and after", "Group commit", "Expiring records", "Sustained puts", "Failover" and "Path resolution": a Latitude.sh `f4.metal.medium` (AMD EPYC 4564P, 16 cores and 32 threads in two L3 groups, one NUMA node, 187 GiB) on Ubuntu 24.04 with Linux 6.8, its CPU governor at `performance`. Every store sits on one Micron 7450 NVMe drive (MTFDKCC1T9TFR), which reports no volatile write cache, under XFS. FoundationDB 7.3.79 runs one process per role on the `ssd-2` engine, with single replication and its data on the same drive: coordinator, cluster controller, master, commit proxy, GRV proxy, resolver, log, storage, ratekeeper, data distributor and consistency scan. `scripts/bench/setup` prepares the machine, and `scripts/bench/run` runs the benchmarks, checks that each role holds a process of its own, and records them in `fdb-roles.txt`. Every metal table comes from one sitting of about three hours. Each backend runs in its own process: in one process, whichever backend ran second lost up to 3%. Controls after the sitting stayed within 3% of its start on stats and within 5% on puts.
 - **EC2,** for "Network storage" and "Idle states": an i7ie.6xlarge (Intel Xeon Platinum 8559C, 24 vCPUs, 192 GiB) on Ubuntu 24.04 with Linux 7.0, with a gp3 volume provisioned at gp3's maximum of 80,000 IOPS and 2,000 MiB/s. Those runs predate the lionturtle backend. Its speed varies between sittings: on the same code and kernel, two instances launched later that day ran about 15% slower across the board, and path resolution, which touches neither disk nor network, 34% slower. So compare numbers only within one sitting on one machine.
 - **A Mac** for "Footprint" and "Freeing a subtree", which measure memory and CPU, and beside metal in "Path resolution": an Apple M3 Max (16 cores, 128 GB) on macOS 26.6.
-- **A Linux desktop** with an Intel Core Ultra 9 285 (24 cores, 125 GiB) on Ubuntu 26.04 with Linux 7.0 for "Bursts on FoundationDB", "Nearby keys on FoundationDB", "Hardlink batches on FoundationDB", "Log batches on FoundationDB", "Conditional writes on FoundationDB", "Files at different versions on FoundationDB", "Short listings on FoundationDB", "Shared conditions on FoundationDB", "Replacing linked files on FoundationDB", "Revocation", "Detaching beside many keys", "Freeing and claiming across tenants", "What FoundationDB charges small keys" and the key rows of "Footprint". The Footprint rows it shares with the Mac match byte for byte.
+- **A Linux desktop** with an Intel Core Ultra 9 285 (24 cores, 125 GiB) on Ubuntu 26.04 with Linux 7.0 for "Bursts on FoundationDB", "Nearby keys on FoundationDB", "Hardlink batches on FoundationDB", "Log batches on FoundationDB", "Conditional writes on FoundationDB", "Files at different versions on FoundationDB", "Short listings on FoundationDB", "Shared conditions on FoundationDB", "Replacing linked files on FoundationDB", "Old values on FoundationDB", "Interleaved directories on FoundationDB", "Revocation", "Detaching beside many keys", "Freeing and claiming across tenants", "What FoundationDB charges small keys" and the key rows of "Footprint". The Footprint rows it shares with the Mac match byte for byte.
 
 Every run uses a release build.
 
@@ -446,6 +446,65 @@ One client under a scoped key alternates replacing 64 files in one batch and che
 | 0 | Stat | 967,536 → 569,999 | 0.59× | 0.062 → 0.113 | 0.185 → 0.250 |
 
 The short control varied considerably. At 100 rounds, two of three runs after the change saw median stats around 0.11 ms. At 500 rounds one of five baseline runs saw 0.12 ms. In five alternating pairs of 500 rounds, replacements ran at 16,907 → 16,893 files/s (p50 3.469 → 3.450 ms, p99 11.332 → 8.440 ms), and stats at 846,203 → 853,833 files/s (p50 0.065 → 0.064 ms, p99 0.205 → 0.209 ms). That repeat included the subsequent change to FoundationDB reads and an experiment with scheduling cache misses. Both operations here use warm data.
+
+## Old values on FoundationDB
+
+```console
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example versions -- 0
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example versions -- 1
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example versions -- 3
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example versions -- 7
+```
+
+As in “Files at different versions on FoundationDB”, each call reads 1,000 values from one of eight directories. The first argument gives the number of earlier 100-byte values for each file. Each replacement has its own commit. The baseline is `2bcbcbb` with the same workload. The comparison changes only how the backend finishes a short page of gets. This section and the next report median cells of three pairs per workload with the second pair reversed on the same Linux desktop and cluster as “Shared conditions on FoundationDB”.
+
+| Old values | Operation | Values/s before → after | Ratio | p50 ms | p99 ms |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 0 | Snapshot | 5,197,115 → 5,037,443 | 0.97× | 0.179 → 0.186 | 0.404 → 0.341 |
+| 0 | List | 758,456 → 709,760 | 0.94× | 1.316 → 1.407 | 1.553 → 1.727 |
+| 1 | Snapshot | 512,486 → 3,083,780 | 6.02× | 1.916 → 0.312 | 2.371 → 0.500 |
+| 1 | List | 302,614 → 652,305 | 2.16× | 3.101 → 1.507 | 7.749 → 2.101 |
+| 3 | Snapshot | 346,031 → 1,410,865 | 4.08× | 2.873 → 0.687 | 3.520 → 1.007 |
+| 3 | List | 250,063 → 472,235 | 1.89× | 3.992 → 2.122 | 4.545 → 2.705 |
+| 7 | Snapshot | 288,902 → 515,528 | 1.78× | 3.475 → 1.912 | 4.221 → 2.673 |
+| 7 | List | 226,340 → 300,459 | 1.33× | 4.333 → 3.308 | 6.717 → 3.941 |
+
+With one old version a 256-row page can answer about 128 gets. The remaining 128 used to take individual calls. Estimating the next page from the first lets most of the remainder fit in one call. Uneven history can fill a follow-up page early too, costing an extra round trip for the individual gets. Each page keeps the original row limit and a 64 KiB target. Large values and long histories can make the backend fall back immediately.
+
+## Interleaved directories on FoundationDB
+
+```console
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example versions -- 0 1
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example versions -- 0 2
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example versions -- 0 4
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example versions -- 0 8
+```
+
+The second argument gives the number of directories to write in turn. For example, alternating between two means a listing typically wants every second file by inode. Each request reads one directory. Both builds use the follow-up pages above. The first requires the first differing byte of two keys to increase by one. The second is an intermediate build allowing an increase of up to four. The match always checks the entire key.
+
+| Directories | Operation | Values/s before → after | Ratio | p50 ms | p99 ms |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | Snapshot | 5,476,810 → 5,180,636 | 0.95× | 0.176 → 0.177 | 0.318 → 0.332 |
+| 1 | List | 710,234 → 730,698 | 1.03× | 1.404 → 1.362 | 1.706 → 1.655 |
+| 2 | Snapshot | 275,351 → 3,054,587 | 11.09× | 3.495 → 0.308 | 4.323 → 0.536 |
+| 2 | List | 212,901 → 594,773 | 2.79× | 4.634 → 1.649 | 5.723 → 2.163 |
+| 4 | Snapshot | 285,737 → 1,382,057 | 4.84× | 3.487 → 0.703 | 4.004 → 1.137 |
+| 4 | List | 214,219 → 519,152 | 2.42× | 4.588 → 1.907 | 6.003 → 2.245 |
+| 8 | Snapshot | 284,239 → 289,152 | 1.02× | 3.495 → 3.459 | 4.013 → 3.984 |
+| 8 | List | 214,631 → 216,516 | 1.01× | 4.611 → 4.596 | 5.130 → 5.103 |
+
+In another three pairs with no gaps and no history, comparing `2bcbcbb` to both FoundationDB changes together, snapshots ran at 4,993,459 → 5,181,825 values/s and listings at 729,886 → 738,384. The no-history differences varied in both directions.
+
+A second comparison widened the step from four to eight, the setting used in the backend. The workload again interleaves eight directories. To repeat the last two rows, pass `3 8` to `versions`.
+
+| Old values | Operation | Values/s at four → eight | Ratio | p50 ms | p99 ms |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 0 | Snapshot | 286,231 → 609,715 | 2.13× | 3.482 → 1.645 | 3.990 → 2.353 |
+| 0 | List | 218,208 → 339,700 | 1.56× | 4.567 → 2.895 | 5.048 → 3.564 |
+| 3 | Snapshot | 285,550 → 270,198 | 0.95× | 3.489 → 3.673 | 4.034 → 4.012 |
+| 3 | List | 214,932 → 208,096 | 0.97× | 4.645 → 4.798 | 5.141 → 5.272 |
+
+With three old values and eight interleaved directories the page can find only about eight requested values in 256 rows. This costs one speculative read before falling back. Even without old values there was a slow run at a step of eight, with snapshot p99 at 13.558 ms.
 
 ## Expiring records
 

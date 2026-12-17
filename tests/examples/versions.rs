@@ -1,5 +1,7 @@
 //! Read values of neighboring files with distinct versions, through storage
 //! and through gRPC. Each file was written in a separate commit.
+//! Optional arguments give the number of old versions per file and the
+//! number of directories to write to in turn (1, 2, 4 or 8).
 //!
 //!     scripts/fdb cargo run --release -p inodedb-tests --features fdb --example versions
 
@@ -29,6 +31,14 @@ fn report(case: &str, mut times: Vec<Duration>) {
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     inodedb_server::keep_freed_memory();
+    let mut args = std::env::args().skip(1);
+    let old = args
+        .next()
+        .map_or(0, |s| s.parse::<usize>().expect("old versions"));
+    let stride = args
+        .next()
+        .map_or(1, |s| s.parse::<usize>().expect("directories"));
+    assert!(stride > 0 && DIRS.is_multiple_of(stride));
     #[cfg(feature = "fdb")]
     let store = inodedb_storage_conformance::backends::Fdb::new().fresh();
     #[cfg(not(feature = "fdb"))]
@@ -37,45 +47,55 @@ async fn main() {
     let db = Client::connect(server.endpoint(), KEY)
         .await
         .expect("connects");
-    let mut keys = Vec::new();
+    let mut keys = vec![Vec::new(); DIRS];
     assert!(
         db.commit((0..DIRS).map(|d| Op::mkdir(format!("d{d}"))))
             .await
             .expect("dirs")
             .all_applied()
     );
-    for dir in 0..DIRS {
-        let mut pending = tokio::task::JoinSet::new();
-        for index in 0..WIDTH {
-            // Interleave file names so directory order differs from inode order.
-            let i = index * 173 % WIDTH;
-            let db = db.clone();
-            pending.spawn(async move {
-                let commit = db
-                    .commit([Op::put(format!("d{dir}/f{i:04}"), vec![i as u8; 100])])
-                    .await
-                    .expect("put");
-                let [Outcome::Applied(Some(h))] = commit.outcomes.as_slice() else {
-                    panic!("one new file")
-                };
-                (h.ino, commit.version, i as u8)
-            });
-            if pending.len() >= 128 || index + 1 == WIDTH {
-                while let Some(done) = pending.join_next().await {
-                    keys.push(done.expect("created"));
+    for generation in 0..=old {
+        for start in (0..DIRS).step_by(stride) {
+            let mut pending = tokio::task::JoinSet::new();
+            for index in 0..WIDTH * stride {
+                let dir = start + index % stride;
+                // Interleave file names so directory order differs from inode order.
+                let i = (index / stride) * 173 % WIDTH;
+                let db = db.clone();
+                pending.spawn(async move {
+                    let commit = db
+                        .commit([Op::put(
+                            format!("d{dir}/f{i:04}"),
+                            vec![(i + old - generation) as u8; 100],
+                        )])
+                        .await
+                        .expect("put");
+                    let [Outcome::Applied(Some(h))] = commit.outcomes.as_slice() else {
+                        panic!("one put")
+                    };
+                    (dir, (h.ino, commit.version, i as u8))
+                });
+                if pending.len() >= 128 || index + 1 == WIDTH * stride {
+                    while let Some(done) = pending.join_next().await {
+                        let (dir, key) = done.expect("written");
+                        if generation == old {
+                            keys[dir].push(key);
+                        }
+                    }
                 }
             }
         }
     }
     server.stop().await;
-    keys.sort_unstable();
+    for group in &mut keys {
+        group.sort_unstable();
+    }
     println!("| Case | Values/s | p50 ms | p99 ms |");
     println!("| --- | ---: | ---: | ---: |");
     let writer = store.for_writer();
     let mut samples = Vec::new();
     for index in 0..ROUNDS {
-        let j = index % DIRS * WIDTH;
-        let group = &keys[j..j + WIDTH];
+        let group = &keys[index % DIRS];
         let reads = group
             .iter()
             .map(|&(ino, v, _)| KvRead::Get(keys::value(ino, v)))

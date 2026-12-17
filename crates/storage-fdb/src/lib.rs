@@ -39,11 +39,12 @@ const LATEST: u8 = 0x02;
 /// the five seconds FoundationDB keeps old versions readable.
 const REUSE: Duration = Duration::from_secs(1);
 
-/// A range pays for itself over a run of small, nearby reads. Cap the
-/// number of keys and ask for one page so a sparse run stays cheap.
+/// A range pays for itself over a run of small, nearby reads. Bound each
+/// page and fall back to point reads when too few keys match.
 const MIN_RUN: usize = 16;
 const MAX_RUN: usize = 256;
 const PAGE_BYTES: usize = 64 * 1024;
+const MAX_STEP: u8 = 8;
 
 /// The longest prefix, which with the tree's byte keeps the trait's keys
 /// within FoundationDB's.
@@ -99,12 +100,14 @@ fn unavailable(error: impl std::fmt::Display) -> StorageError {
 fn nearby(left: &KvRead, right: &KvRead) -> bool {
     match (left, right) {
         (KvRead::Get(a), KvRead::Get(b)) if a.len() == b.len() => {
-            // Look for an increasing counter. A suffix such as a version
-            // can vary independently. The page bounds any intervening keys.
+            // An increasing counter can skip a few numbers when files in
+            // several directories were written together. A suffix such as
+            // a version can vary independently. Bound the first differing
+            // byte and let the page limit bound the intervening records.
             let Some(i) = a.iter().zip(b).position(|(x, y)| x != y) else {
                 return false;
             };
-            a[i].checked_add(1) == Some(b[i])
+            matches!(b[i].checked_sub(a[i]), Some(1..=MAX_STEP))
         }
         (
             KvRead::Scan {
@@ -309,9 +312,40 @@ impl Fdb {
         if reads.len() < MIN_RUN {
             return self.individual(trx, reads).await;
         }
+        let mut results = self.read_page(trx, reads, reads.len()).await?;
+        let rest = &reads[results.len()..];
+        if rest.is_empty() {
+            return Ok(results);
+        }
+        // Interleaved keys (for example older values) can fill the first
+        // page well before the end. Its yield estimates how many gets
+        // another page can answer. Make at most one more round of pages,
+        // all in parallel, then finish any stragglers individually.
+        if matches!(reads[0], KvRead::Get(_)) && results.len() >= MIN_RUN && rest.len() >= MIN_RUN {
+            let pages = rest.chunks(results.len()).map(|part| async move {
+                let mut got = self.read_page(trx, part, reads.len()).await?;
+                if got.len() < part.len() {
+                    got.extend(self.individual(trx, &part[got.len()..]).await?);
+                }
+                Ok::<_, StorageError>(got)
+            });
+            results.extend(try_join_all(pages).await?.into_iter().flatten());
+        } else {
+            results.extend(self.individual(trx, rest).await?);
+        }
+        Ok(results)
+    }
+
+    /// The prefix of a run answered in full by a single bounded page.
+    async fn read_page(
+        &self,
+        trx: &Transaction,
+        reads: &[KvRead],
+        rows: usize,
+    ) -> Result<Vec<KvResult>, StorageError> {
         let mut option = match (&reads[0], &reads[reads.len() - 1]) {
             (KvRead::Get(first), KvRead::Get(last)) => RangeOption {
-                limit: Some(reads.len()),
+                limit: Some(rows),
                 ..RangeOption::from(self.tree(first)..=self.tree(last))
             },
             (KvRead::Scan { range: first, .. }, KvRead::Scan { range: last, .. }) => {
@@ -354,9 +388,6 @@ impl Fdb {
                     }
                 }
             }
-        }
-        if results.len() < reads.len() {
-            results.extend(self.individual(trx, &reads[results.len()..]).await?);
         }
         Ok(results)
     }

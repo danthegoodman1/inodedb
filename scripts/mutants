@@ -1541,6 +1541,19 @@ LIONTURTLE_MUTANTS = [
 # `scripts/fdb python3 scripts/mutants --fdb`.
 FDB_MUTANTS = [
     (
+        "a decreasing key joins an increasing run of gets",
+        [(FDB, "b[i].checked_sub(a[i])", "Some(b[i].abs_diff(a[i]))")],
+    ),
+    (
+        "follow-up pages of gets arrive out of order",
+        [(FDB, "results.extend(try_join_all(pages).await?.into_iter().flatten());",
+          "results.extend(try_join_all(pages).await?.into_iter().rev().flatten());")],
+    ),
+    (
+        "a short follow-up page drops its remaining gets",
+        [(FDB, "if got.len() < part.len() {", "if false {")],
+    ),
+    (
         "a log read stops after the first page",
         [(FDB, """option = current.next_range(&values);
             iteration += 1;

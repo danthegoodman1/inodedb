@@ -328,3 +328,75 @@ async fn neighboring_keys_with_different_suffixes_match_the_exact_version() {
         assert_eq!(got, &want);
     }
 }
+
+/// The first page fits about 64 requested keys. Some later pieces fit
+/// fewer, so even the parallel follow-up reads need individual lookups.
+#[tokio::test(flavor = "multi_thread")]
+async fn short_follow_up_pages_keep_order_and_finish_every_get() {
+    use inodedb_core::keys::{self, KvRead, KvResult};
+    use inodedb_storage::{MAX_VALUE, Storage, Txn};
+    use inodedb_storage_conformance::Backend;
+
+    let store = Fdb::new().fresh();
+    let mut txn = store.begin().await.expect("begin");
+    let mut reads = Vec::new();
+    let mut expected = Vec::new();
+    for i in 1..=256 {
+        let older = if (70..=140).contains(&i) { 10 } else { 3 };
+        for version in 0..older {
+            txn.set(&keys::value(i, version), b"old");
+        }
+        if i == 180 {
+            txn.set(&keys::value(i, 99), &vec![0; MAX_VALUE]);
+        }
+        let key = keys::value(i, 100);
+        let value = (i % 17 != 0).then(|| i.to_be_bytes().to_vec());
+        if let Some(bytes) = &value {
+            txn.set(&key, bytes);
+        }
+        reads.push(KvRead::Get(key));
+        expected.push(KvResult::Get(value));
+    }
+    txn.commit().await.expect("commit");
+    assert_eq!(
+        store.snapshot_read(reads).await.expect("snapshot"),
+        expected
+    );
+}
+
+/// Gaps can stand for another directory's files. A short step backwards
+/// or a repeated key must still end the increasing run.
+#[tokio::test(flavor = "multi_thread")]
+async fn interleaved_gets_skip_other_files_and_stop_at_a_reversal() {
+    use inodedb_core::keys::{self, KvRead, KvResult};
+    use inodedb_storage::{Storage, Txn};
+    use inodedb_storage_conformance::Backend;
+
+    let store = Fdb::new().fresh();
+    let mut txn = store.begin().await.expect("begin");
+    for i in 1..=400 {
+        if i % 19 != 0 {
+            txn.set(&keys::value(i, 500 - i), &i.to_be_bytes());
+        }
+    }
+    txn.commit().await.expect("commit");
+    let mut reads = Vec::new();
+    let mut expected = Vec::new();
+    // Put a reversal on a page that fits. On a sparse page the fallback
+    // to point reads can hide an incorrect choice of the end key.
+    for i in (140..=170)
+        .chain([169, 169])
+        .chain((4..=200).step_by(4))
+        .chain([197, 197])
+        .chain((200..400).step_by(3))
+    {
+        reads.push(KvRead::Get(keys::value(i, 500 - i)));
+        expected.push(KvResult::Get(
+            (i % 19 != 0).then(|| i.to_be_bytes().to_vec()),
+        ));
+    }
+    assert_eq!(
+        store.snapshot_read(reads).await.expect("snapshot"),
+        expected
+    );
+}
