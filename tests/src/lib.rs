@@ -26,7 +26,7 @@ macro_rules! api_conformance {
             puts_and_reads, every_op, every_condition, conditions_skip_and_cascade,
             cold_conditions_preserve_the_first_failure, all_or_nothing_aborts,
             when_fences_the_batch, renaming_moves_a_subtree, listings_page_by_count,
-            listings_page_by_bytes, listings_filter, many_reads_chunk, refuses_bad_requests,
+            listings_page_by_bytes, listings_filter, cold_pages_follow_edits, many_reads_chunk, refuses_bad_requests,
             retries_answer_once, reused_request_ids_are_refused, versions_advance, concurrent_commits_all_apply,
             durable_across_restart, hard_links_count, values_hold_to_the_limit,
             responses_fit_default_limits, lost_answers_apply_once, cut_listings_resume,
@@ -686,6 +686,65 @@ pub async fn listings_filter<B: Backend>(backend: &mut B) {
     );
     assert_eq!(fs(db.list("l/apple").await), FsError::NotDir);
     assert_eq!(fs(db.list("missing").await), FsError::NotFound);
+}
+
+pub async fn cold_pages_follow_edits<B: Backend>(backend: &mut B) {
+    let Fixture { db, server, store } = fresh(backend).await;
+    assert!(
+        db.commit([Op::mkdir("d"), Op::put("d/az", "z"), Op::put("d/a", "a")])
+            .await
+            .expect("commits")
+            .all_applied()
+    );
+    assert!(
+        db.commit([
+            Op::put("d/ab", "b"),
+            Op::link("d/az", "d/ax"),
+            Op::put("d/b", "other")
+        ])
+        .await
+        .expect("commits")
+        .all_applied()
+    );
+    server.stop().await;
+    let Fixture {
+        db,
+        server: _server,
+        ..
+    } = start(store).await;
+    let page = List {
+        prefix: Some(Bytes::from_static(b"a")),
+        limit: 2,
+        values: true,
+        ..List::default()
+    };
+    let first = db.list_with("d", &page).await.expect("first");
+    assert_eq!(names(&first), ["a", "ab"]);
+    assert_eq!(first.entries[1].value.as_deref(), Some(&b"b"[..]));
+    assert!(
+        db.commit([
+            Op::unlink("d/ax"),
+            Op::rename("d/ab", "d/ay"),
+            Op::link("d/az", "d/ac")
+        ])
+        .await
+        .expect("edit")
+        .all_applied()
+    );
+    let rest = List {
+        after: Some(Bytes::from_static(b"ab")),
+        limit: 0,
+        ..page
+    };
+    let next = db.list_with("d", &rest).await.expect("tail");
+    assert_eq!(names(&next), ["ac", "ay", "az"]);
+    for (entry, expected) in next.entries.iter().zip(["z", "b", "z"]) {
+        assert_eq!(entry.value.as_deref(), Some(expected.as_bytes()));
+    }
+    assert_eq!(
+        names(&db.list("d").await.expect("all")),
+        ["a", "ac", "ay", "az", "b"]
+    );
 }
 
 pub async fn many_reads_chunk<B: Backend>(backend: &mut B) {

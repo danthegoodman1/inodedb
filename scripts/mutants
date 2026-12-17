@@ -262,6 +262,10 @@ MUTANTS = [
           "let response = self\n            .retry(|mut rpc| {\n                let mut request = request.clone();\n                request.request_id = request_id();\n                let request = self.request(request);")],
     ),
     (
+        "a listing asks for missing records in name order, once per link",
+        [(QUERY, "needs.sort_unstable(); needs.dedup();", "")],
+    ),
+    (
         "a resumed listing starts over",
         [(CLIENT, "let after = entries\n                .last()\n                .map(|entry| entry.name.clone())\n                .or_else(|| options.after.clone());",
           "let after = options.after.clone();")],
@@ -1548,6 +1552,11 @@ FDB_MUTANTS = [
     (
         "an adjoining scan loses its limit",
         [(FDB, "KvRead::Scan { range: a, limit: usize::MAX, }, KvRead::Scan { range: b, limit: usize::MAX, },", "KvRead::Scan { range: a, .. }, KvRead::Scan { range: b, .. },")],
+    ),
+    (
+        "a range of gets accepts another version of the same key",
+        [(FDB, "let found = pairs.next_if(|(k, _)| *k == wanted);",
+          "let found = pairs.next_if(|(k, _)| *k == wanted || (wanted.len() >= 8 && k.get(..wanted.len() - 8) == wanted.get(..wanted.len() - 8)));")],
     ),
     (
         "a range of gets takes the next key for a missing one",

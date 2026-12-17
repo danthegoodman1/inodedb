@@ -99,12 +99,12 @@ fn unavailable(error: impl std::fmt::Display) -> StorageError {
 fn nearby(left: &KvRead, right: &KvRead) -> bool {
     match (left, right) {
         (KvRead::Get(a), KvRead::Get(b)) if a.len() == b.len() => {
-            // Look for an increasing counter, allowing a carry into the
-            // byte before it. The keys may share a suffix too.
+            // Look for an increasing counter. A suffix such as a version
+            // can vary independently. The page bounds any intervening keys.
             let Some(i) = a.iter().zip(b).position(|(x, y)| x != y) else {
                 return false;
             };
-            a[i].checked_add(1) == Some(b[i]) && a.get(i + 2..) == b.get(i + 2..)
+            a[i].checked_add(1) == Some(b[i])
         }
         (
             KvRead::Scan {

@@ -356,6 +356,25 @@ Continuous, independent creates of 100-byte files, three passes per build, alter
 
 Shorter batch trials took 30 samples with `chain` and 20 without. Running them before the five-second controls gave 14.1× for chained creates and 25.8× for chained replacements. Running them two seconds after the ten-second controls gave 8.7× and 24.4×. Independent replacements went from 45,829 to 51,106 puts/s in the first series and from 45,161 to 34,664 in the second. The isolated runs above separate the batch trials from the continuous load.
 
+## Files at different versions on FoundationDB
+
+```console
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example versions
+```
+
+Each of eight directories holds 1,000 files of 100 bytes each. The example submits a separate commit per file, 128 at a time, with names permuted so that name order differs from inode order. A writer's storage handle reads the values of one directory per snapshot in key order. A gRPC client lists one directory with values per request, after warming the directory entries and inode records, with zero value cache. Each pass visits the directories in turn 256 times in all and checks every payload. Rates count values and latencies cover 1,000 values.
+
+The baseline is `159f8d8` with the same example. The middle build allows a changing suffix after the counter in the backend's nearby reads. The last build also sorts and deduplicates the records a listing needs. These runs precede the change to cold directory scans below. Each cell is the median of three runs per build with fresh prefixes on the Linux desktop's single-process FoundationDB 7.3.79 cluster, single replication and an 8 GiB memory engine. The second pass reversed the order of the builds.
+
+| Workload | Baseline | Changing suffix | Changing suffix and key order |
+| --- | ---: | ---: | ---: |
+| Snapshot values/s | 278,852 | 5,190,837 | 5,013,566 |
+| Snapshot p50 / p99 ms | 3.503 / 4.400 | 0.181 / 0.315 | 0.188 / 0.356 |
+| Listing values/s | 213,212 | 210,923 | 711,671 |
+| Listing p50 / p99 ms | 4.663 / 5.482 | 4.725 / 6.225 | 1.379 / 1.813 |
+
+The earlier nearby read required a matching suffix. Files created in one batch share a value version, but files created separately usually broke the run. Relaxing that test helps when keys arrive in order. With names shuffled, the gRPC gain comes when the listing also asks for misses in key order. The server builds its answer in name order. Old versions and large values can still fill a range page early, in which case the remaining keys take another round on the same snapshot.
+
 ## Expiring records
 
 ```console

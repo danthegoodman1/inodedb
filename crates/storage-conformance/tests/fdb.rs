@@ -296,3 +296,35 @@ async fn what_foundationdb_charges_small_keys() {
         println!("| {len} | {} bytes | {} bytes |", charge[0], charge[1]);
     }
 }
+
+/// A counter followed by a changing suffix may have many stored versions.
+/// Request both missing and present keys across a carry and a large value.
+#[tokio::test(flavor = "multi_thread")]
+async fn neighboring_keys_with_different_suffixes_match_the_exact_version() {
+    use inodedb_core::keys::{self, KvRead, KvResult};
+    use inodedb_storage::{MAX_VALUE, Storage, Txn};
+    use inodedb_storage_conformance::Backend;
+
+    let store = Fdb::new().fresh();
+    let mut txn = store.begin().await.expect("begin");
+    let mut reads = Vec::new();
+    let mut expected = Vec::new();
+    for i in 240..540 {
+        let version = 900 - i;
+        txn.set(&keys::value(i, version - 1), b"older");
+        txn.set(&keys::value(i, version + 1), b"newer");
+        let key = keys::value(i, version);
+        let value = (i % 7 != 0).then(|| vec![i as u8; if i == 260 { MAX_VALUE } else { 20 }]);
+        if let Some(bytes) = &value {
+            txn.set(&key, bytes);
+        }
+        reads.push(KvRead::Get(key));
+        expected.push(KvResult::Get(value));
+    }
+    txn.commit().await.expect("commit");
+    let actual = store.snapshot_read(reads).await.expect("snapshot");
+    assert_eq!(actual.len(), expected.len());
+    for (got, want) in actual.iter().zip(expected) {
+        assert_eq!(got, &want);
+    }
+}

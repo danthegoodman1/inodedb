@@ -175,6 +175,14 @@ fn detached_within(view: &dyn View, root: Ino, version: Version, ino: Ino) -> Lo
         .is_some_and(|above| above.contains(&root)))
 }
 
+/// Ask once for each missing record in key order, so neighboring reads
+/// can share a range. Retrying the query restores the requested order.
+fn missing(mut needs: Vec<Read>) -> Vec<Read> {
+    needs.sort_unstable();
+    needs.dedup();
+    needs
+}
+
 pub fn run(view: &dyn View, root: Ino, query: &Query) -> Result<QueryResult, Vec<Read>> {
     let single = |read| vec![read];
     match query {
@@ -190,9 +198,7 @@ pub fn run(view: &dyn View, root: Ino, query: &Query) -> Result<QueryResult, Vec
             if needs.is_empty() {
                 Ok(QueryResult::Many(results))
             } else {
-                needs.sort();
-                needs.dedup();
-                Err(needs)
+                Err(missing(needs))
             }
         }
         Query::Kept { freed, above } => {
@@ -290,7 +296,7 @@ pub fn run(view: &dyn View, root: Ino, query: &Query) -> Result<QueryResult, Vec
                     })
                     .collect();
                 if !needs.is_empty() {
-                    return Err(needs);
+                    return Err(missing(needs));
                 }
             }
             let mut spent = 0usize;
@@ -328,7 +334,7 @@ pub fn run(view: &dyn View, root: Ino, query: &Query) -> Result<QueryResult, Vec
                 }
             }
             if !needs.is_empty() {
-                return Err(needs);
+                return Err(missing(needs));
             }
             if !*attrs {
                 for listed in &mut entries {
