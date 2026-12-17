@@ -210,6 +210,26 @@ Read rates count records and read latencies cover 1,000 records. With 16 readers
 
 Two more pairs ran for 20 seconds per build with 16 readers (`-- 20 16`). The new build went first in the first pair, partly overlapping the workspace tests. Writes went from 24 to 225 puts/s, p99 from 92.489 to 10.308 ms. With the tests finished and the baseline going first, writes went from 25 to 268 puts/s, p99 from 90.236 to 5.719 ms.
 
+### Adjoining scans on FoundationDB
+
+```console
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example nearby -- --links
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example nearby -- --links 6 16
+```
+
+Changing a file can require finding all its names. On a cold cache the writer asks for one scan of the file's back-pointers per inode. The earlier change (`a8d50d5`) grouped point reads but still sent these scans individually. Adjoining scans with no limit now share the first page, with the same 256-read cap and 64 KiB byte target. A scan that crosses the page boundary runs again in full alongside the remaining scans.
+
+On the same Linux desktop with FoundationDB 7.3.79, one process, single replication and an 8 GiB memory storage engine, the first command uses the same 100 directories and 1,000 files per directory as above. Each file has one name. The storage pass reads all 1,000 link sets per snapshot. Each gRPC pass starts a fresh server without preload, then changes modes, replaces 100-byte values or unlinks files in batches of 1,000. Only the one client runs. Each cell is the median of three runs with the same example on fresh prefixes.
+
+| Work per call | Files/s at `a8d50d5` | Files/s with adjoining scans | p50 ms before → after | p99 ms before → after |
+| --- | ---: | ---: | ---: | ---: |
+| 1,000 link scans | 208,376 | 4,646,535 | 4.774 → 0.210 | 5.620 → 0.360 |
+| 1,000 mode changes | 66,517 | 96,259 | 14.687 → 10.213 | 23.032 → 22.857 |
+| 1,000 replacements | 35,866 | 47,349 | 25.071 → 20.964 | 51.627 → 27.174 |
+| 1,000 unlinks | 28,749 | 32,757 | 31.388 → 27.265 | 69.587 → 50.982 |
+
+The second command uses the 16-reader stress test above with back-pointer scans in place of inode gets. Across three six-second runs per build, reversing the order on the second pair, storage readers went from 148,291 to 9,917,020 files/s. The one gRPC writer went from 27 to 250 puts/s (9.26×), p50 from 30.783 to 3.875 ms and p99 from 82.356 to 7.282 ms. This comparison isolates scan contention. The cold API passes above put the gain for writes alone at 14% to 45%.
+
 ## Expiring records
 
 ```console

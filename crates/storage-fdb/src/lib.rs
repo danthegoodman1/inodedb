@@ -94,20 +94,30 @@ fn unavailable(error: impl std::fmt::Display) -> StorageError {
     StorageError::Unavailable(error.to_string())
 }
 
-/// A hint only. Look for an increasing counter anywhere in equal-length
-/// keys, allowing a carry into the byte before it. Keys with a common
-/// suffix can be close together too.
+/// Runs contain either increasing gets or adjoining scans. Keep scans
+/// with their own limits separate, since each can skip part of its range.
 fn nearby(left: &KvRead, right: &KvRead) -> bool {
-    let (KvRead::Get(a), KvRead::Get(b)) = (left, right) else {
-        return false;
-    };
-    if a.len() != b.len() {
-        return false;
+    match (left, right) {
+        (KvRead::Get(a), KvRead::Get(b)) if a.len() == b.len() => {
+            // Look for an increasing counter, allowing a carry into the
+            // byte before it. The keys may share a suffix too.
+            let Some(i) = a.iter().zip(b).position(|(x, y)| x != y) else {
+                return false;
+            };
+            a[i].checked_add(1) == Some(b[i]) && a.get(i + 2..) == b.get(i + 2..)
+        }
+        (
+            KvRead::Scan {
+                range: a,
+                limit: usize::MAX,
+            },
+            KvRead::Scan {
+                range: b,
+                limit: usize::MAX,
+            },
+        ) => a.start < a.end && a.end == b.start && b.start < b.end,
+        _ => false,
     }
-    let Some(i) = a.iter().zip(b).position(|(x, y)| x != y) else {
-        return false;
-    };
-    a[i].checked_add(1) == Some(b[i]) && a.get(i + 2..) == b.get(i + 2..)
 }
 
 impl Fdb {
@@ -284,9 +294,9 @@ impl Fdb {
         .await
     }
 
-    /// Match one range page against strictly increasing gets. Extra keys
-    /// can fill the page, and a large value can end it early. Only a key
-    /// the page has passed or a finished range proves a miss.
+    /// Match one range page to the reads it answers in full. If the page
+    /// ends mid-scan, retry that scan and the rest in parallel, so a long
+    /// scan never makes the others wait for all its pages.
     async fn read_run(
         &self,
         trx: &Transaction,
@@ -295,35 +305,50 @@ impl Fdb {
         if reads.len() < MIN_RUN {
             return self.individual(trx, reads).await;
         }
-        fn key(read: &KvRead) -> &[u8] {
-            match read {
-                KvRead::Get(key) => key,
-                _ => unreachable!("only gets form runs"),
+        let mut option = match (&reads[0], &reads[reads.len() - 1]) {
+            (KvRead::Get(first), KvRead::Get(last)) => RangeOption {
+                limit: Some(reads.len()),
+                ..RangeOption::from(self.tree(first)..=self.tree(last))
+            },
+            (KvRead::Scan { range: first, .. }, KvRead::Scan { range: last, .. }) => {
+                RangeOption::from(self.tree(&first.start)..self.tree(&last.end))
             }
-        }
-        let first = self.tree(key(&reads[0]));
-        let last = self.tree(key(&reads[reads.len() - 1]));
-        let option = RangeOption {
-            limit: Some(reads.len()),
-            target_bytes: PAGE_BYTES,
-            mode: StreamingMode::WantAll,
-            ..RangeOption::from(first..=last)
+            _ => unreachable!("a run never mixes gets and scans"),
         };
+        option.target_bytes = PAGE_BYTES;
+        option.mode = StreamingMode::WantAll;
         let mut results = Vec::with_capacity(reads.len());
         {
             let page = trx.get_range(&option, 1, true).await.map_err(unavailable)?;
             let strip = self.prefix.len() + 1;
+            let last = page.last().map(|pair| &pair.key()[strip..]);
             let mut pairs = page
                 .iter()
                 .map(|p| (&p.key()[strip..], p.value()))
                 .peekable();
-            for wanted in reads.iter().map(key) {
-                while pairs.next_if(|(k, _)| *k < wanted).is_some() {}
-                if pairs.peek().is_none() && page.more() {
-                    break;
+            for read in reads {
+                match read {
+                    KvRead::Get(wanted) => {
+                        let wanted = wanted.as_slice();
+                        while pairs.next_if(|(k, _)| *k < wanted).is_some() {}
+                        if pairs.peek().is_none() && page.more() {
+                            break;
+                        }
+                        let found = pairs.next_if(|(k, _)| *k == wanted);
+                        results.push(KvResult::Get(found.map(|(_, value)| value.to_vec())));
+                    }
+                    KvRead::Scan { range, .. } => {
+                        // A key at the exclusive end belongs to the next scan.
+                        if page.more() && last.is_none_or(|key| key < range.end.as_slice()) {
+                            break;
+                        }
+                        let mut part = Vec::new();
+                        while let Some((k, v)) = pairs.next_if(|(k, _)| *k < range.end.as_slice()) {
+                            part.push((k.to_vec(), v.to_vec()));
+                        }
+                        results.push(KvResult::Scan(part));
+                    }
                 }
-                let found = pairs.next_if(|(k, _)| *k == wanted);
-                results.push(KvResult::Get(found.map(|(_, value)| value.to_vec())));
             }
         }
         if results.len() < reads.len() {

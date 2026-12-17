@@ -59,6 +59,59 @@ async fn nearby_gets_match_only_their_keys_and_finish_the_run() {
     }
 }
 
+/// Neighboring ranges can share a page. Each scan still owns its lower
+/// bound and stops at its own limit, even if the page breaks mid-scan.
+#[tokio::test(flavor = "multi_thread")]
+async fn adjoining_scans_keep_their_boundaries_and_finish_short_pages() {
+    use inodedb_core::keys::{KeyRange, KvRead, KvResult};
+    use inodedb_storage::{MAX_VALUE, Storage, Txn};
+    use inodedb_storage_conformance::Backend;
+
+    let store = Fdb::new().fresh();
+    let mut txn = store.begin().await.expect("begin");
+    let mut stored = Vec::new();
+    for i in 0..100u8 {
+        // Empty ranges, exact boundary keys, and one range larger than a page.
+        if !i.is_multiple_of(7) {
+            stored.push((vec![i], vec![i]));
+            stored.push((vec![i, 0], vec![i; if i == 60 { MAX_VALUE } else { 2 }]));
+            stored.push((vec![i, 1], Vec::new()));
+        }
+    }
+    for (key, value) in &stored {
+        txn.set(key, value);
+    }
+    txn.commit().await.expect("commit");
+
+    let mut reads = Vec::new();
+    let mut expected = Vec::new();
+    // Keys in the gap at 43 belong to neither neighboring scan.
+    for i in (0..99).filter(|&i| i != 43).chain([8, 9, 8]) {
+        let limit = match i {
+            24 => 1,
+            25 => 0,
+            _ => usize::MAX,
+        };
+        let range = KeyRange {
+            start: vec![i],
+            end: vec![i + 1],
+        };
+        let pairs = stored
+            .iter()
+            .filter(|(key, _)| range.contains(key))
+            .take(limit)
+            .cloned()
+            .collect();
+        expected.push(KvResult::Scan(pairs));
+        reads.push(KvRead::Scan { range, limit });
+    }
+    let actual = store.snapshot_read(reads).await.expect("snapshot");
+    assert_eq!(actual.len(), expected.len());
+    for (index, (got, want)) in actual.iter().zip(&expected).enumerate() {
+        assert!(got == want, "scan {index}");
+    }
+}
+
 /// FoundationDB charges a write of a small key several times the key's
 /// bytes: the key three times over when set, four when cleared, and a fixed
 /// sum for each write. A transaction of small keys fits as

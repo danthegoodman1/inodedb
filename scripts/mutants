@@ -1482,6 +1482,22 @@ LIONTURTLE_MUTANTS = [
 # `scripts/fdb python3 scripts/mutants --fdb`.
 FDB_MUTANTS = [
     (
+        "an adjoining scan takes keys from a gap",
+        [(FDB, "a.end == b.start", "a.end <= b.start")],
+    ),
+    (
+        "an adjoining scan takes the first key of the next one",
+        [(FDB, "pairs.next_if(|(k, _)| *k < range.end.as_slice())", "pairs.next_if(|(k, _)| *k <= range.end.as_slice())")],
+    ),
+    (
+        "an adjoining scan ends at a page boundary",
+        [(FDB, "if page.more() && last.is_none_or(|key| key < range.end.as_slice()) {", "if false {")],
+    ),
+    (
+        "an adjoining scan loses its limit",
+        [(FDB, "KvRead::Scan { range: a, limit: usize::MAX, }, KvRead::Scan { range: b, limit: usize::MAX, },", "KvRead::Scan { range: a, .. }, KvRead::Scan { range: b, .. },")],
+    ),
+    (
         "a range of gets takes the next key for a missing one",
         [(FDB, "let found = pairs.next_if(|(k, _)| *k == wanted);", "let found = pairs.next();")],
     ),
