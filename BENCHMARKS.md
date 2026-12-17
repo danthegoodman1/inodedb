@@ -7,7 +7,7 @@ Four machines:
 - **Metal,** for "Devices", "Operations", "Before and after", "Group commit", "Expiring records", "Sustained puts", "Failover" and "Path resolution": a Latitude.sh `f4.metal.medium` (AMD EPYC 4564P, 16 cores and 32 threads in two L3 groups, one NUMA node, 187 GiB) on Ubuntu 24.04 with Linux 6.8, its CPU governor at `performance`. Every store sits on one Micron 7450 NVMe drive (MTFDKCC1T9TFR), which reports no volatile write cache, under XFS. FoundationDB 7.3.79 runs one process per role on the `ssd-2` engine, with single replication and its data on the same drive: coordinator, cluster controller, master, commit proxy, GRV proxy, resolver, log, storage, ratekeeper, data distributor and consistency scan. `scripts/bench/setup` prepares the machine, and `scripts/bench/run` runs the benchmarks, checks that each role holds a process of its own, and records them in `fdb-roles.txt`. Every metal table comes from one sitting of about three hours. Each backend runs in its own process: in one process, whichever backend ran second lost up to 3%. Controls after the sitting stayed within 3% of its start on stats and within 5% on puts.
 - **EC2,** for "Network storage" and "Idle states": an i7ie.6xlarge (Intel Xeon Platinum 8559C, 24 vCPUs, 192 GiB) on Ubuntu 24.04 with Linux 7.0, with a gp3 volume provisioned at gp3's maximum of 80,000 IOPS and 2,000 MiB/s. Those runs predate the lionturtle backend. Its speed varies between sittings: on the same code and kernel, two instances launched later that day ran about 15% slower across the board, and path resolution, which touches neither disk nor network, 34% slower. So compare numbers only within one sitting on one machine.
 - **A Mac** for "Footprint" and "Freeing a subtree", which measure memory and CPU, and beside metal in "Path resolution": an Apple M3 Max (16 cores, 128 GB) on macOS 26.6.
-- **A Linux desktop** for "Revocation", "Detaching beside many keys" and "Freeing and claiming across tenants", which measure CPU and count reads, "What FoundationDB charges small keys", which counts, and the key rows of "Footprint": an Intel Core Ultra 9 285 (24 cores, 125 GiB) on Ubuntu 26.04 with Linux 7.0. The Footprint rows it shares with the Mac match byte for byte.
+- **A Linux desktop** with an Intel Core Ultra 9 285 (24 cores, 125 GiB) on Ubuntu 26.04 with Linux 7.0 for "Bursts on FoundationDB", "Revocation", "Detaching beside many keys", "Freeing and claiming across tenants", "What FoundationDB charges small keys" and the key rows of "Footprint". The Footprint rows it shares with the Mac match byte for byte.
 
 Every run uses a release build.
 
@@ -146,6 +146,31 @@ Each client commits one 100-byte file per batch into its own directory, waiting 
 - With one batch per group, every batch waits for its own durable commit, so 128 clients get at most 1.7 times one client's throughput.
 - At 128 clients, grouping multiplies FoundationDB's throughput by 30, SQLite's by 3.3, and RocksDB's and lionturtle's by 2.4, since a sync there takes 24 µs and the device no longer sets the pace.
 - At 128 clients, grouped commits reach 45,000 batches a second on lionturtle, 40,000 on RocksDB, 30,000 on SQLite and 29,000 on FoundationDB.
+
+## Bursts on FoundationDB
+
+```console
+scripts/fdb cargo run --release -p inodedb-tests --example bursts --features fdb -- 5 16
+```
+
+One Rust client on one connection creates 100-byte files. It waits for every answer before starting the next burst. All writes in a burst are ready together. Each latency runs from that instant through building the requests to the individual reply. The benchmark checks every outcome and the number of committed versions. Batches per storage transaction come from the changes in the head's version and beat, including any background commits in the beat.
+
+The Linux desktop ran FoundationDB 7.3.79 in a container with one process, single replication and the memory storage engine, with 4 GiB available to storage. The server ran on two threads and the client on one. Each cell is the median of three five-second passes, alternating the same benchmark on `79ad264` and this tree, each pass on fresh prefixes.
+
+| Server | Requests per burst | Puts per request | Files/s | Batches/s | Batches per storage transaction | p50 ms | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `79ad264` | 1 | 1 | 346 | 346 | 1.00 | 2.754 | 5.376 |
+| This tree | 1 | 1 | 343 | 343 | 1.00 | 2.757 | 5.729 |
+| `79ad264` | 16 | 1 | 2,614 | 2,614 | 8.00 | 5.922 | 8.803 |
+| This tree | 16 | 1 | 4,630 | 4,630 | 15.65 | 3.302 | 5.991 |
+| `79ad264` | 1 | 16 | 5,121 | 320 | 1.00 | 2.999 | 6.024 |
+| This tree | 1 | 16 | 4,983 | 311 | 1.00 | 3.002 | 6.388 |
+
+The connection was still queuing requests when the engine took the first ones. On `79ad264` a burst of 16 independent requests averaged two storage commits. Checking the queue again as the writer works usually fits them into one, with no timer. For that same workload, throughput rose 77% and median latency fell 44%. Each request still has its own request id, version and log entry.
+
+The larger gain comes from having work ready together. Against one put at a time on this tree, 16 independent requests gave 13.5 times the throughput for 0.55 ms more at the median. One batch of 16 puts gave 14.5 times the file rate for 0.25 ms more, with one request id and one version for all 16 files. Waiting for more writes to arrive would add that wait to latency.
+
+Continuous writes already collect behind the commit in flight. In the `ops` benchmark at 64 clients on the same cluster, the median rate across five passes went from 8,928 to 8,840 puts/s and p50 from 6.58 to 6.62 ms. The median p99 rose from 14.72 to 15.98 ms, with no consistent direction. In the first three passes of two seconds each, p99 ranged from 13.98 to 32.12 ms before and 15.98 to 17.83 ms after. In two more passes of seven seconds each, reversing which build went first, the ranges were 14.10 to 16.50 ms before and 13.57 to 14.11 ms after.
 
 ## Expiring records
 

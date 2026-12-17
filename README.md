@@ -37,7 +37,7 @@ Every commit goes through the writer's in-memory cache, so the writer answers re
 
 **A warm start.** A starting writer or standby reads the tree into its cache while it serves, directories first and up to its budget, so 16 clients stat 224,000 to 255,000 files a second as a server starts.
 
-**Checked by deterministic simulation.** Each seed runs random batches from several clients through writer crashes, storage faults and stalls, network loss and reordering, drifting clocks, and standby takeovers, and checks every answer against a naive path model. A failing seed replays exactly, and each of 284 planted bugs must be caught by some test.
+**Checked by deterministic simulation.** Each seed runs random batches from several clients through writer crashes, storage faults and stalls, network loss and reordering, drifting clocks, and standby takeovers, and checks every answer against a naive path model. A failing seed replays exactly, and each of the 286 planted bugs in the default suite must be caught by some test.
 
 ## Performance
 
@@ -85,6 +85,8 @@ Every batch leaves a request record, and once records reach their lifetime, each
 | While records expire | 41,549 | 21,007 | 32,753 | 36,872 | 16,423 |
 
 Grouping hides most of a sync's cost: at 128 clients it multiplies FoundationDB's commit throughput by 30, even on a drive this fast. On gp3 at its maximum provisioning, where a sync costs 28 times this drive's, it multiplied SQLite's, RocksDB's and FoundationDB's by 17 to 18 ([Network storage](BENCHMARKS.md#network-storage)). Failover takes the writer's lease plus a margin: 6.3 s by default on FoundationDB, and 0.9 s with a 600 ms lease. A clean stop hands the store to a standby at once.
+
+When several writes are ready together, send them in one `Client::commit` if they can share a version. For separate versions, issue concurrent commits through clones of one `Client`. The writer can put those requests in the same storage transaction without waiting for more work. [Bursts on FoundationDB](BENCHMARKS.md#bursts-on-foundationdb) measures both cases.
 
 ### Trade-offs
 

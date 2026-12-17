@@ -1265,6 +1265,16 @@ MUTANTS = [
         self.send_due = true;""", "self.pump();")],
     ),
     (
+        "a burst misses submissions queued while it ran",
+        [(ENGINE, "if remaining == 0 || inbox.is_empty() {",
+          "if remaining < BURST || inbox.is_empty() {")],
+    ),
+    (
+        "each addition to a burst gets the whole command budget",
+        [(ENGINE, "inbox.poll_recv_many(&mut cx, burst, remaining)",
+          "inbox.poll_recv_many(&mut cx, burst, BURST)")],
+    ),
+    (
         "a standby never preloads",
         [(STANDBY, """if self.config.preload {
                 self.preload_dirs = BTreeSet::from([ROOT]);""", """if false {
