@@ -2,7 +2,7 @@
 
 use crate::auth::{KeyId, KeyRecord};
 use crate::codec::{Dec, DecodeError};
-use crate::keys::{self, KeyRange, KvRead, KvResult};
+use crate::keys::{self, KeyRange, KvRead, KvResult, Pairs};
 use crate::ops::Recorded;
 use crate::types::{Entry, Ino, Inode, Name, Version};
 use bytes::Bytes;
@@ -18,6 +18,12 @@ pub enum Read {
     Entries {
         dir: Ino,
         limit: Option<usize>,
+    },
+    /// Up to `limit` entries starting at `start`, inclusive.
+    Page {
+        dir: Ino,
+        start: Name,
+        limit: usize,
     },
     /// Every link to a file.
     Backptrs(Ino),
@@ -38,6 +44,13 @@ impl Read {
             Read::Entries { dir, limit } => KvRead::Scan {
                 range: KeyRange::prefix(keys::entry_prefix(*dir)),
                 limit: limit.unwrap_or(usize::MAX),
+            },
+            Read::Page { dir, start, limit } => KvRead::Scan {
+                range: KeyRange {
+                    start: keys::entry(*dir, start),
+                    end: keys::prefix_end(&keys::entry_prefix(*dir)),
+                },
+                limit: *limit,
             },
             Read::Backptrs(ino) => KvRead::Scan {
                 range: KeyRange::prefix(keys::backptr_prefix(*ino)),
@@ -65,18 +78,34 @@ impl Read {
                 name.clone(),
                 value.map(|bytes| Entry::from_bytes(&bytes)).transpose()?,
             ),
-            (Read::Entries { dir, limit }, KvResult::Scan(pairs)) => {
-                let complete = limit.is_none_or(|limit| pairs.len() < limit);
-                let prefix = keys::entry_prefix(*dir).len();
-                let mut entries = Vec::with_capacity(pairs.len());
-                for (key, value) in pairs {
-                    let name = key.get(prefix..).ok_or(DecodeError)?;
-                    entries.push((Name::from(name), Some(Entry::from_bytes(&value)?)));
-                }
-                Fact::Listing {
-                    dir: *dir,
-                    entries,
-                    complete,
+            (Read::Entries { dir, limit }, KvResult::Scan(pairs)) => Fact::Listing {
+                dir: *dir,
+                complete: limit.is_none_or(|limit| pairs.len() < limit),
+                entries: decode_entries(*dir, pairs)?,
+            },
+            (Read::Page { dir, start, limit }, KvResult::Scan(pairs)) => {
+                let entries = decode_entries(*dir, pairs)?;
+                if start.is_empty() && entries.len() < *limit {
+                    Fact::Listing {
+                        dir: *dir,
+                        entries,
+                        complete: true,
+                    }
+                } else {
+                    // Keep the original boundary even if rebasing removes
+                    // the last name or inserts one past the page.
+                    let end = if entries.len() == *limit {
+                        let (last, _) = entries.last().ok_or(DecodeError)?;
+                        Some(after_name(last))
+                    } else {
+                        None
+                    };
+                    Fact::Page {
+                        dir: *dir,
+                        start: start.clone(),
+                        end,
+                        entries,
+                    }
                 }
             }
             (Read::Backptrs(ino), KvResult::Scan(pairs)) => {
@@ -123,6 +152,23 @@ impl Read {
     }
 }
 
+fn decode_entries(dir: Ino, pairs: Pairs) -> Result<Vec<(Name, Option<Entry>)>, DecodeError> {
+    let prefix = keys::entry_prefix(dir).len();
+    let mut entries = Vec::with_capacity(pairs.len());
+    for (key, value) in pairs {
+        let name = key.get(prefix..).ok_or(DecodeError)?;
+        entries.push((Name::from(name), Some(Entry::from_bytes(&value)?)));
+    }
+    Ok(entries)
+}
+
+/// The least byte string strictly past this name.
+pub(crate) fn after_name(name: &[u8]) -> Name {
+    let mut past = name.to_vec();
+    past.push(0);
+    past.into()
+}
+
 /// What storage held for one read, at some version.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Fact {
@@ -134,6 +180,13 @@ pub enum Fact {
         dir: Ino,
         entries: Vec<(Name, Option<Entry>)>,
         complete: bool,
+    },
+    /// All entries in `start..end`. No end means the rest of the directory.
+    Page {
+        dir: Ino,
+        start: Name,
+        end: Option<Name>,
+        entries: Vec<(Name, Option<Entry>)>,
     },
     Backptrs(Ino, BTreeSet<(Ino, Name)>),
     Value(Ino, Version, Option<Bytes>),

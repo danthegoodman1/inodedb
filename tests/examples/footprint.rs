@@ -241,6 +241,24 @@ fn main() {
             }),
         ),
         (
+            "Directory with one cached range",
+            Box::new(move |index| Fact::Page {
+                dir: index + 2,
+                start: name(0),
+                end: Some(name(2)),
+                entries: vec![(name(1), entry(index))],
+            }),
+        ),
+        (
+            "Disjoint range with one name",
+            Box::new(move |index| Fact::Page {
+                dir: 1,
+                start: name(index * 2),
+                end: Some(name(index * 2 + 1)),
+                entries: vec![(name(index * 2), entry(index))],
+            }),
+        ),
+        (
             "7-byte name in a large directory",
             Box::new(move |index| Fact::Entry(1, name(index), entry(index + 2))),
         ),

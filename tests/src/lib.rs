@@ -589,13 +589,15 @@ pub async fn renaming_moves_a_subtree<B: Backend>(backend: &mut B) {
 }
 
 pub async fn listings_page_by_count<B: Backend>(backend: &mut B) {
+    let Fixture { db, server, store } = fresh(backend).await;
+    db.commit([Op::mkdir("big")]).await.expect("commits");
+    puts(&db, "big", 2500, |index| Bytes::from(format!("v{index}"))).await;
+    server.stop().await;
     let Fixture {
         db,
         server: _server,
         ..
-    } = fresh(backend).await;
-    db.commit([Op::mkdir("big")]).await.expect("commits");
-    puts(&db, "big", 2500, |index| Bytes::from(format!("v{index}"))).await;
+    } = start(store).await;
     let listing = db.list("big").await.expect("lists");
     let expected: Vec<String> = (0..2500).map(|index| format!("f{index:05}")).collect();
     assert_eq!(names(&listing), expected, "every entry once, in name order");

@@ -375,6 +375,37 @@ The baseline is `159f8d8` with the same example. The middle build allows a chang
 
 The earlier nearby read required a matching suffix. Files created in one batch share a value version, but files created separately usually broke the run. Relaxing that test helps when keys arrive in order. With names shuffled, the gRPC gain comes when the listing also asks for misses in key order. The server builds its answer in name order. Old versions and large values can still fill a range page early, in which case the remaining keys take another round on the same snapshot.
 
+## Short listings on FoundationDB
+
+```console
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example pages -- 5 4096
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example pages -- 5 32768
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example pages -- 5 131072
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example ops -- 5 fdb put
+```
+
+A gRPC client lists 32 names after a cursor that advances 997 places each call, wrapping before the last page. It checks every name. The mixed pass adds a second client creating 100-byte files in a different directory, waiting for each durable commit. The server starts cold for each pass, with two workers, preload off and a 512 KiB tree cache. The 4,096 names fit in that cache. The two larger directories exceed it. The clients run on a separate runtime in the same process.
+
+The baseline is `159f8d8` plus the benchmark. The other build includes the versioned reads above and the cold listing change. Both used fresh prefixes on the cluster above. Each cell is the median of three five-second runs per build, seven runs for 131,072 files because write latency varied. The build that went first alternated between pairs. Each rate counts completed calls per second, each latency one call. The write-only controls use the standard `ops` benchmark with its usual cache and eight server workers.
+
+| Files | Operation | Calls/s before → after | Ratio | p50 ms before → after | p99 ms before → after |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 4,096 | List alone | 30,919.6 → 29,733.9 | 0.96× | 0.025 → 0.025 | 0.035 → 0.036 |
+| 4,096 | List with puts | 28,565.0 → 30,573.9 | 1.07× | 0.030 → 0.025 | 0.038 → 0.038 |
+| 4,096 | Put with lists | 352.7 → 351.9 | 1.00× | 2.774 → 2.775 | 4.305 → 4.382 |
+| 32,768 | List alone | 97.0 → 11,027.8 | 113.69× | 10.283 → 0.081 | 11.772 → 0.162 |
+| 32,768 | List with puts | 87.5 → 10,045.1 | 114.80× | 11.081 → 0.089 | 28.887 → 0.157 |
+| 32,768 | Put with lists | 180.5 → 344.7 | 1.91× | 5.082 → 2.735 | 10.800 → 6.014 |
+| 131,072 | List alone | 19.1 → 9,357.9 | 489.94× | 48.379 → 0.089 | 157.161 → 0.171 |
+| 131,072 | List with puts | 20.9 → 9,884.3 | 472.93× | 45.958 → 0.088 | 117.861 → 0.153 |
+| 131,072 | Put with lists | 157.0 → 335.7 | 2.14× | 2.953 → 2.731 | 29.914 → 6.913 |
+| | Put alone, 1 client | 333 → 327 | 0.98× | 2.763 → 2.759 | 6.229 → 7.388 |
+| | Put alone, 64 clients | 9,706 → 9,677 | 1.00× | 6.328 → 6.309 | 11.019 → 11.843 |
+
+On a miss the server used to fetch the entire directory. When it exceeded the cache budget the next short listing could pay the same cost again. Now a miss here reads at most 33 names, including the one that tells the server more follow. The cache remembers the bounds it covered. Walking a whole cold directory can take more storage round trips, one per page. The large ratios apply to short listings under cache pressure.
+
+Across the seven largest mixed passes, writes ranged from 73.4 to 167.1/s before and 192.1 to 342.3/s after. The first two passes with the change saw p50 write latency of 4.72 to 4.73 ms and p99 of 19.60 to 22.66 ms. The remaining five saw p50 of 2.72 to 2.73 ms and p99 of 6.42 to 7.70 ms. With no listings, median write latency moved less than 1% and p99 rose in both controls.
+
 ## Expiring records
 
 ```console
@@ -556,6 +587,8 @@ What state costs. Log and storage bytes come from the harness's writer over the 
 | Inode record | 247 | 250 |
 | Empty directory | 188 | 570 |
 | Directory of one 7-byte name | 651 | 657 |
+| Directory with one cached range | 1,111 | 1,823 |
+| Disjoint range with one name | 163 | 229 |
 | 7-byte name in a large directory | 86 | 87 |
 | File's one link, by a 7-byte name | 446 | 447 |
 | Empty value | 188 | 200 |

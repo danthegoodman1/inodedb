@@ -266,6 +266,18 @@ MUTANTS = [
         [(QUERY, "needs.sort_unstable(); needs.dedup();", "")],
     ),
     (
+        "a cold page reads the rest of the directory",
+        [(VIEW, "limit: *limit,", "limit: usize::MAX,")],
+    ),
+    (
+        "a cached page ends the listing even with a gap ahead",
+        [(CACHE, "if page.len() == limit || end == Bound::Unbounded {", "if true {")],
+    ),
+    (
+        "a partial directory leaves its range index uncharged",
+        [(CACHE, "self.bytes = Self::INDEX_BYTES;", "self.bytes = 0;")],
+    ),
+    (
         "a resumed listing starts over",
         [(CLIENT, "let after = entries\n                .last()\n                .map(|entry| entry.name.clone())\n                .or_else(|| options.after.clone());",
           "let after = options.after.clone();")],

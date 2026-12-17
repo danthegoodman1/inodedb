@@ -4,8 +4,8 @@ use crate::auth::{KeyId, KeyRecord, Keys};
 use crate::delta::{Delta, Freed, Links};
 use crate::ops::Recorded;
 use crate::snapshot::Kept;
-use crate::types::{Entry, Ino, Inode, Kind, Name, Version};
-use crate::view::{Fact, Lookup, Read, View};
+use crate::types::{Entry, Ino, Inode, Kind, MAX_NAME, Name, Version};
+use crate::view::{Fact, Lookup, Read, View, after_name};
 use bytes::Bytes;
 use std::collections::btree_map;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -246,6 +246,62 @@ impl Dir {
     }
 }
 
+/// Disjoint, half-open ranges whose names the cache knows in full.
+/// Only partially listed directories need this index.
+#[derive(Default, Debug)]
+struct Pages {
+    ranges: BTreeMap<Name, Option<Name>>,
+    bytes: usize,
+}
+
+impl Pages {
+    // Both B-trees need room for a node even with one range.
+    const INDEX_BYTES: usize = 1024;
+
+    fn range_bytes(start: &[u8], end: Option<&[u8]>) -> usize {
+        128 + start.len() + end.map_or(0, <[u8]>::len)
+    }
+
+    fn add(&mut self, mut start: Name, mut end: Option<Name>) {
+        if self.ranges.is_empty() {
+            self.bytes = Self::INDEX_BYTES;
+        }
+        // Extend the preceding range if the new page touches it.
+        if let Some((first, last)) = self.ranges.range::<Name, _>(..=&start).next_back()
+            && last.as_ref().is_none_or(|last| *last >= start)
+        {
+            start = first.clone();
+        }
+        // Coalesce every range the page crosses, including that predecessor.
+        while let Some((first, _)) = self.ranges.range::<Name, _>(&start..).next() {
+            if end.as_ref().is_some_and(|last| first > last) {
+                break;
+            }
+            let first = first.clone();
+            let last = self.ranges.remove(&first).expect("present");
+            self.bytes -= Self::range_bytes(&first, last.as_deref());
+            end = match (end, last) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                _ => None,
+            };
+        }
+        self.bytes += Self::range_bytes(&start, end.as_deref());
+        self.ranges.insert(start, end);
+    }
+
+    fn through(&self, start: &[u8]) -> Option<Bound<&[u8]>> {
+        let (_, end) = self
+            .ranges
+            .range::<[u8], _>((Bound::Unbounded, Bound::Included(start)))
+            .next_back()?;
+        match end {
+            None => Some(Bound::Unbounded),
+            Some(last) if last.as_ref() > start => Some(Bound::Excluded(last)),
+            Some(_) => None,
+        }
+    }
+}
+
 #[derive(Default, Debug)]
 pub struct Cache {
     budget: Budget,
@@ -255,6 +311,7 @@ pub struct Cache {
     value_bytes: usize,
     inodes: BTreeMap<Ino, Held<Option<Inode>>>,
     dirs: BTreeMap<Ino, Held<Dir>>,
+    pages: BTreeMap<Ino, Pages>,
     backptrs: BTreeMap<Ino, Held<Links>>,
     values: BTreeMap<(Ino, Version), Held<Option<Bytes>>>,
     requests: BTreeMap<u128, Option<Recorded>>,
@@ -342,7 +399,14 @@ impl Cache {
         }
     }
 
+    fn drop_pages(&mut self, dir: Ino) {
+        if let Some(pages) = self.pages.remove(&dir) {
+            self.tree_bytes -= pages.bytes;
+        }
+    }
+
     fn remove_dir(&mut self, dir: Ino) -> Option<Dir> {
+        self.drop_pages(dir);
         self.order.tree.forget(Record::Entries(dir));
         let cached = self.dirs.remove(&dir)?.record;
         self.tree_bytes -= cached.bytes;
@@ -546,11 +610,45 @@ impl Cache {
             Fact::Entry(dir, name, entry) => {
                 self.edit_dir(dir, |cached| cached.put(name, entry));
             }
+            Fact::Page {
+                dir,
+                start,
+                end,
+                entries,
+            } => {
+                self.edit_dir(dir, |cached| {
+                    for (name, entry) in entries {
+                        cached.put(name, entry);
+                    }
+                });
+                if self.dirs[&dir].record.complete {
+                    return;
+                }
+                let pages = self.pages.entry(dir).or_default();
+                self.tree_bytes -= pages.bytes;
+                pages.add(start, end);
+                self.tree_bytes += pages.bytes;
+                if pages.through(b"") == Some(Bound::Unbounded) {
+                    self.drop_pages(dir);
+                    self.edit_dir(dir, |cached| {
+                        cached.complete = true;
+                        cached.entries.retain(|name, entry| {
+                            if entry.is_none() {
+                                cached.bytes -= name_bytes(name);
+                            }
+                            entry.is_some()
+                        });
+                    });
+                }
+            }
             Fact::Listing {
                 dir,
                 entries,
                 complete,
             } => {
+                if complete {
+                    self.drop_pages(dir);
+                }
                 self.edit_dir(dir, |cached| {
                     if complete {
                         cached.restart();
@@ -588,6 +686,7 @@ impl Cache {
         for ino in &delta.created {
             match delta.inodes.get(ino).and_then(|change| change.after) {
                 Some(inode) if inode.kind == Kind::Dir => {
+                    self.drop_pages(*ino);
                     self.edit_dir(*ino, Dir::restart);
                 }
                 _ => {
@@ -709,8 +808,15 @@ impl Cache {
             return self.value_bytes + value_bytes(value) <= self.budget.value_bytes;
         }
         let bytes = match fact {
-            Fact::Listing { entries, .. } => {
+            Fact::Listing { entries, .. } | Fact::Page { entries, .. } => {
+                let index = match fact {
+                    Fact::Page { start, end, .. } => {
+                        Pages::INDEX_BYTES + Pages::range_bytes(start, end.as_deref())
+                    }
+                    _ => 0,
+                };
                 DIR_BYTES
+                    + index
                     + entries
                         .iter()
                         .map(|(name, _)| name_bytes(name))
@@ -744,7 +850,13 @@ impl View for Cache {
             if let Some(entry) = cached.entries.get(name) {
                 return Ok(*entry);
             }
-            if cached.complete {
+            if cached.complete
+                || self
+                    .pages
+                    .get(&dir)
+                    .and_then(|pages| pages.through(name))
+                    .is_some()
+            {
                 return Ok(None);
             }
         }
@@ -796,15 +908,46 @@ impl View for Cache {
     }
 
     fn listing(&self, dir: Ino, start: Bound<&[u8]>, limit: usize) -> Lookup<Vec<(Name, Entry)>> {
-        match self.dirs.get(&dir).map(Held::read) {
-            Some(cached) if cached.complete => Ok(cached
-                .entries
-                .range::<[u8], _>((start, Bound::Unbounded))
+        let cached = self.dirs.get(&dir).map(Held::read);
+        let read = |dir: &Dir, start, end| {
+            dir.entries
+                .range::<[u8], _>((start, end))
                 .filter_map(|(name, entry)| entry.map(|entry| (name.clone(), entry)))
                 .take(limit)
-                .collect()),
-            _ => Err(Read::Entries { dir, limit: None }),
+                .collect::<Vec<_>>()
+        };
+        if let Some(held) = cached
+            && held.complete
+        {
+            return Ok(read(held, start, Bound::Unbounded));
         }
+        if limit == usize::MAX {
+            return Err(Read::Entries { dir, limit: None });
+        }
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        // Wire cursors can be longer than any legal name.
+        let first = match start {
+            Bound::Unbounded => Name::default(),
+            Bound::Included(name) if name.len() <= MAX_NAME => Name::from(name),
+            Bound::Included(name) | Bound::Excluded(name) => {
+                after_name(&name[..name.len().min(MAX_NAME)])
+            }
+        };
+        if let Some(held) = cached
+            && let Some(end) = self.pages.get(&dir).and_then(|pages| pages.through(&first))
+        {
+            let page = read(held, Bound::Included(first.as_ref()), end);
+            if page.len() == limit || end == Bound::Unbounded {
+                return Ok(page);
+            }
+        }
+        Err(Read::Page {
+            dir,
+            start: first,
+            limit,
+        })
     }
 
     fn free_entry(&self, version: Version, ino: Ino) -> Lookup<Option<Vec<Ino>>> {
@@ -946,6 +1089,38 @@ pub fn rebase(fact: Fact, read_at: Version, to: Version, window: &[&Delta]) -> O
                 dir,
                 entries: known.into_iter().collect(),
                 complete,
+            }
+        }
+        Fact::Page {
+            dir,
+            start,
+            end,
+            entries,
+        } => {
+            let mut known: BTreeMap<Name, Option<Entry>> = entries.into_iter().collect();
+            let bounds = (
+                Bound::Included(&start),
+                end.as_ref().map_or(Bound::Unbounded, Bound::Excluded),
+            );
+            for delta in deltas {
+                if !forward && delta.created.contains(&dir) {
+                    return Some(Fact::Listing {
+                        dir,
+                        entries: Vec::new(),
+                        complete: true,
+                    });
+                }
+                if let Some(names) = delta.entries.get(&dir) {
+                    for (name, change) in names.range::<Name, _>(bounds) {
+                        known.insert(name.clone(), side(change.before, change.after));
+                    }
+                }
+            }
+            Fact::Page {
+                dir,
+                start,
+                end,
+                entries: known.into_iter().collect(),
             }
         }
         Fact::Backptrs(ino, mut links) => {
@@ -1092,7 +1267,114 @@ mod tests {
             .values()
             .map(|held| links_bytes(&held.record))
             .sum();
-        dirs + cache.inodes.len() * INODE_BYTES + links
+        let pages: usize = cache
+            .pages
+            .values()
+            .map(|pages| {
+                let bytes = Pages::INDEX_BYTES
+                    + pages
+                        .ranges
+                        .iter()
+                        .map(|(start, end)| Pages::range_bytes(start, end.as_deref()))
+                        .sum::<usize>();
+                assert_eq!(pages.bytes, bytes);
+                bytes
+            })
+            .sum();
+        dirs + pages + cache.inodes.len() * INODE_BYTES + links
+    }
+
+    #[test]
+    fn page_boundaries_survive_inflight_edits_in_either_direction() {
+        use crate::keys::{self, KvResult};
+
+        let page = Read::Page {
+            dir: 1,
+            start: name("b"),
+            limit: 2,
+        };
+        let fact = page
+            .fact(KvResult::Scan(vec![
+                (keys::entry(1, b"b"), file(2).expect("entry").to_bytes()),
+                (keys::entry(1, b"d"), file(4).expect("entry").to_bytes()),
+            ]))
+            .expect("page");
+        for (from, to) in [(1, 2), (2, 1)] {
+            let change = |before, after| {
+                if from < to {
+                    Change { before, after }
+                } else {
+                    Change {
+                        before: after,
+                        after: before,
+                    }
+                }
+            };
+            let mut delta = Delta::new(2);
+            delta.entries.insert(
+                1,
+                BTreeMap::from([
+                    (name("d"), change(file(4), None)),
+                    (name("x"), change(None, file(9))),
+                ]),
+            );
+            let mut cache = Cache::new();
+            cache.fill(Fact::Entry(1, name("z"), file(10)));
+            cache.fill(rebase(fact.clone(), from, to, &[&delta]).expect("rebased page"));
+            let start = Bound::Included(&b"b"[..]);
+            assert!(matches!(cache.listing(1, start, 2), Err(Read::Page { .. })));
+            assert!(cache.entry(1, b"a").is_err());
+            assert!(cache.entry(1, b"da").is_err());
+            assert_eq!(cache.entry(1, b"c"), Ok(None));
+            assert_eq!(cache.entry(1, b"d"), Ok(None));
+            delta
+                .entries
+                .get_mut(&1)
+                .expect("directory")
+                .insert(name("c"), change(None, file(3)));
+            cache.fill(rebase(fact.clone(), from, to, &[&delta]).expect("insert"));
+            assert_eq!(
+                cache.listing(1, start, 2),
+                Ok(vec![
+                    (name("b"), file(2).expect("entry")),
+                    (name("c"), file(3).expect("entry"))
+                ])
+            );
+        }
+    }
+
+    #[test]
+    fn merging_completing_and_evicting_pages_account_for_their_index() {
+        let page = |start: &str, end: Option<&str>| Fact::Page {
+            dir: 1,
+            start: name(start),
+            end: end.map(name),
+            entries: vec![],
+        };
+        let mut cache = Cache::with_budget(budget(0));
+        cache.fill(Fact::Entry(1, name("x"), None));
+        for fact in [
+            page("b", Some("e")),
+            page("h", None),
+            page("c", Some("f")),
+            page("f", Some("h")),
+        ] {
+            cache.fill(fact);
+            assert_eq!(cache.tree_bytes(), recount(&cache));
+        }
+        assert_eq!(cache.pages[&1].ranges.len(), 1);
+        assert!(cache.listing(1, Bound::Unbounded, 1).is_err());
+        assert_eq!(cache.listing(1, Bound::Included(b"b"), 1), Ok(vec![]));
+        cache.fill(page("", Some("b")));
+        assert_eq!(cache.tree_bytes(), DIR_BYTES, "no index or negatives left");
+        assert_eq!(cache.listing(1, Bound::Unbounded, usize::MAX), Ok(vec![]));
+        cache.evict(u64::MAX);
+        cache.fill(page("b", None));
+        assert!(cache.tree_bytes() > DIR_BYTES);
+        cache.evict(u64::MAX);
+        assert_eq!(cache.tree_bytes(), 0);
+        cache.fill(Fact::Entry(1, name("x"), file(2)));
+        assert!(cache.listing(1, Bound::Included(b"b"), 1).is_err());
     }
 
     #[test]

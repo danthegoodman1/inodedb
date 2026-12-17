@@ -1,5 +1,6 @@
 //! What a cold directory listing asks storage for, and what it can reuse.
 
+use inodedb_core::keys::{self, KeyRange, KvRead};
 use inodedb_core::query::{self, Query, QueryResult, Target};
 use inodedb_core::types::{Ino, Name};
 use inodedb_core::view::Read;
@@ -40,6 +41,61 @@ fn check(h: &mut Harness, q: &Query, expected: &[&str], has_more: bool) {
             .map(|entry| &*entry.name)
             .eq(expected.iter().map(|s| s.as_bytes()))
     );
+}
+
+#[test]
+fn short_listings_read_one_page_and_reuse_only_covered_names() {
+    let mut h = Harness::new();
+    h.ops([
+        mkdir("d"),
+        put("d/a", ""),
+        put("d/aa", ""),
+        put("d/ab", ""),
+        put("d/b", ""),
+        put("d/c", ""),
+        put("d/z", ""),
+    ]);
+    let dir = cold(&mut h);
+    let page = list(Some("a"), Some("a"), 1);
+    let scan = |start: &[u8]| KvRead::Scan {
+        range: KeyRange {
+            start: keys::entry(dir, start),
+            end: keys::prefix_end(&keys::entry_prefix(dir)),
+        },
+        limit: 2,
+    };
+    assert_eq!(needs(&h, &page)[0].kv(), scan(b"a\0"));
+    let prefix = list(Some("a"), Some("b"), 1);
+    assert_eq!(needs(&h, &prefix)[0].kv(), scan(b"b"));
+    let long = "z".repeat(10_000);
+    let past = list(Some(&long), None, 1);
+    let mut bounded = vec![b'z'; inodedb_core::types::MAX_NAME];
+    bounded.push(0);
+    assert_eq!(needs(&h, &past)[0].kv(), scan(&bounded));
+    check(&mut h, &past, &[], false);
+    check(&mut h, &page, &["aa"], true);
+    let reads = h.reads;
+    check(&mut h, &page, &["aa"], true);
+    assert_eq!(h.reads, reads);
+    check(&mut h, &list(Some("c"), None, 2), &["z"], false);
+    h.ops([unlink("d/ab")]);
+    // The old page now holds only aa. The cached tail cannot fill the gap.
+    let middle = list(Some("a"), None, 2);
+    check(&mut h, &middle, &["aa", "b"], true);
+    h.ops([put("d/aaa", "")]);
+    check(&mut h, &middle, &["aa", "aaa"], true);
+    check(&mut h, &prefix, &["b"], false);
+    check(&mut h, &list(None, None, 1), &["a"], true);
+    let reads = h.reads;
+    check(
+        &mut h,
+        &list(None, None, 10),
+        &["a", "aa", "aaa", "b", "c", "z"],
+        false,
+    );
+    assert_eq!(h.reads, reads, "the pages together cover the directory");
+    cold(&mut h);
+    assert_eq!(needs(&h, &page)[0].kv(), scan(b"a\0"));
 }
 
 #[test]

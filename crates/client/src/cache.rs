@@ -579,10 +579,12 @@ impl Cached {
     async fn fill(&self, path: &Path, read: Read, reached: &[Ino]) -> Result<(), Error> {
         let depth = |ino: Ino| reached.iter().position(|reached| *reached == ino);
         match read {
-            Read::Entries { dir, .. } | Read::Entry(dir, _) => match depth(dir) {
-                Some(depth) => self.fill_dir(&path.names[..depth], dir).await,
-                None => Ok(()),
-            },
+            Read::Page { dir, .. } | Read::Entries { dir, .. } | Read::Entry(dir, _) => {
+                match depth(dir) {
+                    Some(depth) => self.fill_dir(&path.names[..depth], dir).await,
+                    None => Ok(()),
+                }
+            }
             Read::Inode(ino) => match depth(ino) {
                 Some(0) => {
                     let (at, root) = self.client.stat_at(crate::Target::from("")).await?;
@@ -900,7 +902,7 @@ impl Snapshot<'_> {
             error => error,
         };
         match read {
-            Read::Entries { dir, .. } | Read::Entry(dir, _) => {
+            Read::Page { dir, .. } | Read::Entries { dir, .. } | Read::Entry(dir, _) => {
                 let options = List {
                     attrs: true,
                     ..List::default()
