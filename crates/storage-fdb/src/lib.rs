@@ -19,7 +19,7 @@
 #![cfg(feature = "fdb")]
 
 use foundationdb::api::NetworkAutoStop;
-use foundationdb::options::{ConflictRangeType, StreamingMode};
+use foundationdb::options::{ConflictRangeType, StreamingMode, TransactionOption};
 use foundationdb::{Database, FdbError, RangeOption, Transaction};
 use futures_util::future::try_join_all;
 use inodedb_core::keys::{self, KeyRange, KvRead, KvResult, KvWrite, Pairs, WriteSet};
@@ -243,6 +243,10 @@ impl Fdb {
     /// declared read makes any commit to the head since then conflict.
     fn trx_after(&self, version: i64) -> Result<Transaction, StorageError> {
         let trx = self.latest_trx()?;
+        // Only commit_group uses this transaction. It issues no reads, so
+        // the client needn't index mutations for later reads in the group.
+        trx.set_option(TransactionOption::ReadYourWritesDisable)
+            .map_err(unavailable)?;
         trx.set_read_version(version);
         let head = self.tree(&keys::head());
         let mut end = head.clone();

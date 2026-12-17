@@ -1482,6 +1482,14 @@ LIONTURTLE_MUTANTS = [
 # `scripts/fdb python3 scripts/mutants --fdb`.
 FDB_MUTANTS = [
     (
+        "a writer's ordinary transaction cannot read its own writes",
+        [(FDB, "let Some(known) = &self.known else {",
+          """if self.known.is_some() {
+            trx.set_option(TransactionOption::ReadYourWritesDisable).map_err(unavailable)?;
+        }
+        let Some(known) = &self.known else {""")],
+    ),
+    (
         "an adjoining scan takes keys from a gap",
         [(FDB, "a.end == b.start", "a.end <= b.start")],
     ),
@@ -1512,10 +1520,8 @@ FDB_MUTANTS = [
     ),
     (
         "a group runs at the newest version its handle knows",
-        [(FDB, """let trx = self.latest_trx()?;
-        trx.set_read_version(version);
-        let head = self.tree(&keys::head());""", """let trx = self.latest_trx()?;
-        let _ = version;
+        [(FDB, """trx.set_read_version(version);
+        let head = self.tree(&keys::head());""", """let _ = version;
         let head = self.tree(&keys::head());""")],
     ),
     (

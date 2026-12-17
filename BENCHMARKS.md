@@ -230,6 +230,27 @@ On the same Linux desktop with FoundationDB 7.3.79, one process, single replicat
 
 The second command uses the 16-reader stress test above with back-pointer scans in place of inode gets. Across three six-second runs per build, reversing the order on the second pair, storage readers went from 148,291 to 9,917,020 files/s. The one gRPC writer went from 27 to 250 puts/s (9.26×), p50 from 30.783 to 3.875 ms and p99 from 82.356 to 7.282 ms. This comparison isolates scan contention. The cold API passes above put the gain for writes alone at 14% to 45%.
 
+### Write-only groups on FoundationDB
+
+```console
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example ops -- 5 fdb put
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example nearby -- --links 15 16
+```
+
+A group following the writer's own head uses an explicit conflict range and never reads its writes. Setting `ReadYourWritesDisable` on that transaction saves the client the cost of indexing those writes. The three cold passes above also ran a third build with this option on top of the adjoining scans change (`981615c`). Each row shows the extra gain from the option alone.
+
+| Work per call | Files/s at `981615c` | Files/s with option | p50 ms before → after | p99 ms before → after |
+| --- | ---: | ---: | ---: | ---: |
+| 1,000 mode changes | 96,259 | 100,414 | 10.213 → 9.806 | 22.857 → 22.974 |
+| 1,000 replacements | 47,349 | 56,024 | 20.964 → 17.525 | 27.174 → 23.380 |
+| 1,000 unlinks | 32,757 | 34,751 | 27.265 → 24.178 | 50.982 → 48.116 |
+
+With both changes, cold replacements gained 56% over `a8d50d5`. One 15-second run per build of the 16-reader link stress test, starting with the new build, measured 27 → 262 puts/s, p50 of 31.147 → 3.613 ms and p99 of 74.122 → 8.212 ms.
+
+Continuous 100-byte creates varied more. Two preliminary two-second runs of the new build overlapped other test clusters starting up and saw p99 of 67 and 218 ms at 64 clients. FoundationDB logged a 205 ms disk sync. We repeated the test in isolation on a fresh cluster for five seconds per client count, three times per build. Medians against `a8d50d5` were 192 → 206 puts/s at one client and 8,224 → 8,525 at 64. At 64 clients p50 went from 6.736 to 6.840 ms and p99 from 13.757 to 13.735 ms. Rates on the new build ranged from 5,648 to 9,881 puts/s, so these runs establish no clear speedup for small writes alone.
+
+A longer check of the option alone ran `ops` for 12 seconds per client count on `981615c` and then with the option. One client measured 349 → 343 puts/s and p99 of 4.411 → 5.600 ms. At 64 clients the figures were 8,392 → 8,146 puts/s and 18.869 → 17.344 ms.
+
 ## Expiring records
 
 ```console

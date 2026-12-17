@@ -6,6 +6,49 @@ use inodedb_storage_conformance::conformance;
 conformance!(Fdb::new());
 conformance!(@tests Fdb::new(); a_writers_handle_reads_from_its_latest_commit);
 
+/// A writer can skip read-your-writes bookkeeping only for a write-only
+/// group. The group still applies in order and conflicts with other readers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_only_group_keeps_order_and_conflicts() {
+    use inodedb_core::keys::{self, KeyRange, KvWrite, WriteSet};
+    use inodedb_core::writer::CommitOutcome;
+    use inodedb_storage::{CommitError, Storage, Txn};
+    use inodedb_storage_conformance::Backend;
+
+    let store = Fdb::new().fresh();
+    let writer = store.for_writer();
+    let mut first = WriteSet::default();
+    first.set(keys::head(), b"h1".to_vec());
+    assert_eq!(
+        writer.commit_group(None, first.into()).await,
+        CommitOutcome::Committed
+    );
+
+    let mut reader = writer.begin().await.expect("begin");
+    reader.set(b"own", b"value");
+    assert_eq!(
+        reader.get(b"own").await.expect("read own write"),
+        Some(b"value".to_vec())
+    );
+    assert_eq!(reader.get(b"r/b").await.expect("read"), None);
+
+    let mut next = WriteSet::default();
+    next.set(b"r/a".to_vec(), vec![1]);
+    next.writes
+        .push(KvWrite::ClearRange(KeyRange::prefix(b"r/".to_vec())));
+    next.set(b"r/b".to_vec(), vec![2]);
+    next.set(keys::head(), b"h2".to_vec());
+    assert_eq!(
+        writer.commit_group(Some(b"h1".to_vec()), next.into()).await,
+        CommitOutcome::Committed
+    );
+    assert_eq!(reader.commit().await, Err(CommitError::Conflict));
+
+    let mut check = store.begin().await.expect("begin");
+    assert_eq!(check.get(b"r/a").await.expect("cleared"), None);
+    assert_eq!(check.get(b"r/b").await.expect("set"), Some(vec![2]));
+}
+
 /// A run of gets may share a range page. Missing keys, unrequested keys
 /// and the page ending early must leave each result in its own place.
 #[tokio::test(flavor = "multi_thread")]
