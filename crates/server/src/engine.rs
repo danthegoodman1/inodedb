@@ -20,6 +20,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::task::{Context, Waker};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -114,9 +115,7 @@ enum Command {
 /// and commits heartbeats, and a standby reads the head record.
 const TICK: Duration = Duration::from_millis(100);
 
-/// The most commands the engine takes at once. Those it takes together share
-/// one look at the clock and one trip through the writer's actions, so
-/// batches that queued while it worked commit as one group.
+/// The most commands the engine handles before draining the writer's actions.
 const BURST: usize = 256;
 
 /// What a server that can answer reports: a started writer, or a standby
@@ -855,6 +854,28 @@ async fn follow_log<S: Storage>(
 /// Log entries a follower reads at once.
 const LOG_BATCH: usize = 256;
 
+/// While the writer runs the first submissions, the connection can queue
+/// the rest of the same burst. Take those too before sending the group.
+/// Each new set of commands gets a fresh clock reading in `handle`.
+fn handle_burst(
+    inbox: &mut mpsc::Receiver<Command>,
+    burst: &mut Vec<Command>,
+    mut handle: impl FnMut(std::vec::Drain<'_, Command>),
+) {
+    let mut remaining = BURST;
+    while !burst.is_empty() {
+        remaining -= burst.len();
+        handle(burst.drain(..));
+        if remaining == 0 || inbox.is_empty() {
+            break;
+        }
+        // Poll once without waiting under the role lock. The outer loop
+        // installs its own waker the next time it waits for a command.
+        let mut cx = Context::from_waker(Waker::noop());
+        let _ = inbox.poll_recv_many(&mut cx, burst, remaining);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run<S: Storage + Clone>(
     storage: S,
@@ -912,25 +933,27 @@ async fn run<S: Storage + Clone>(
     let mut burst = Vec::with_capacity(BURST);
     while inbox.recv_many(&mut burst, BURST).await > 0 {
         let mut held = role.write().expect("no thread panics holding the role");
-        match &mut *held {
-            Role::Write(writer) => writer.set_now(writer_now()),
-            Role::Follow(follower) => follower.set_now(steady()),
-        }
-        for command in burst.drain(..) {
-            match command {
-                Command::Ready { reply } => readying.push(reply),
-                Command::Release { reply } => match &mut *held {
-                    Role::Write(writer) => {
-                        writer.release();
-                        node.releasing = Some(reply);
-                    }
-                    Role::Follow(_) => {
-                        let _ = reply.send(());
-                    }
-                },
-                command => node.handle(&mut held, command, &mut next_token),
+        handle_burst(&mut inbox, &mut burst, |commands| {
+            match &mut *held {
+                Role::Write(writer) => writer.set_now(writer_now()),
+                Role::Follow(follower) => follower.set_now(steady()),
             }
-        }
+            for command in commands {
+                match command {
+                    Command::Ready { reply } => readying.push(reply),
+                    Command::Release { reply } => match &mut *held {
+                        Role::Write(writer) => {
+                            writer.release();
+                            node.releasing = Some(reply);
+                        }
+                        Role::Follow(_) => {
+                            let _ = reply.send(());
+                        }
+                    },
+                    command => node.handle(&mut held, command, &mut next_token),
+                }
+            }
+        });
         let (mut actions, mut writing) = node.actions(&mut held);
         if let Role::Write(writer) = &*held
             && writer.is_stopped()
@@ -1066,6 +1089,41 @@ mod tests {
 
     fn stat_root() -> Query {
         Query::Stat(inodedb_core::query::Target::Path(Path::root()))
+    }
+
+    #[test]
+    fn a_burst_takes_submissions_as_it_runs_up_to_its_limit() {
+        let (tx, mut inbox) = mpsc::channel(BURST);
+        let submit = |id| Command::Submit {
+            caller: Caller::Trusted(ROOT),
+            batch: Batch {
+                request_id: id as u128,
+                ..Batch::default()
+            },
+            reply: oneshot::channel().0,
+        };
+        let mut burst = vec![submit(0)];
+        let mut seen = Vec::new();
+        handle_burst(&mut inbox, &mut burst, |commands| {
+            for command in commands {
+                let Command::Submit { batch, .. } = command else {
+                    panic!("only submissions");
+                };
+                seen.push(batch.request_id as usize);
+                // More arrive during both the first and the second pass.
+                match batch.request_id {
+                    0 => tx.try_send(submit(1)).expect("room"),
+                    1 => {
+                        for id in 2..=BURST {
+                            tx.try_send(submit(id)).expect("room");
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+        assert_eq!(seen, (0..BURST).collect::<Vec<_>>());
+        assert_eq!(inbox.len(), 1);
     }
 
     /// A read the cache holds answers on the request's own task, so it needs

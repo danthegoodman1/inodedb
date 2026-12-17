@@ -89,9 +89,48 @@ MUTANTS = [
           "inode.version = self.version;\n        if inode.nlink == 1 {")],
     ),
     (
+        "each link edit forgets earlier names in its batch",
+        [(EXEC, "change.after.get_or_insert_default()", """change.after = change.before.clone();
+        change.after.get_or_insert_default()""")],
+    ),
+    (
+        "editing links loses the file's original names",
+        [(EXEC, "after: before.clone(), before,", "after: before.clone(), before: None,")],
+    ),
+    (
         "an op applies though the op it names was skipped",
-        [(EXEC, "Pred::Applied(index) => outcomes.get(*index).is_some_and(Outcome::applied),",
-          "Pred::Applied(index) => *index < outcomes.len(),")],
+        [(EXEC, "Pred::Applied(index) => return Ok(outcomes.get(*index).is_some_and(Outcome::applied)),",
+          "Pred::Applied(index) => return Ok(*index < outcomes.len()),")],
+    ),
+    (
+        "a shared condition overlooks an edit through a hardlink",
+        [(EXEC, "check.inodes.contains(&ino)", "false")],
+    ),
+    (
+        "a shared condition overlooks a rename on its path",
+        [(EXEC, ".is_some_and(|names| names.contains(name))", ".is_some_and(|_| false)")],
+    ),
+    (
+        "a stable condition is checked before every op",
+        [(EXEC, "Check::Passed => self.checked = watched,", "Check::Passed => self.checked = None,")],
+    ),
+    (
+        "all of a file's names belong to its first parent",
+        [(DELTA, "if first == last => 1,", "if true => 1,")],
+    ),
+    (
+        "a pending op stalls the reads of every op that depends on it",
+        [(EXEC, "Err(Pending::Op) => Outcome::Applied { ino: None },",
+          "Err(Pending::Op) => Outcome::Skipped(Skip::Aborted),")],
+    ),
+    (
+        "a condition reads one predicate per round",
+        [(EXEC, "result = Check::Pending; if needs.len() == MAX_READS {",
+          "result = Check::Pending; if !needs.is_empty() {")],
+    ),
+    (
+        "a condition blames its last predicate for an earlier failure",
+        [(EXEC, "return Check::Failed(index);", "return Check::Failed(preds.len() - 1);")],
     ),
     (
         "an all-or-nothing batch applies part of itself",
@@ -176,6 +215,10 @@ MUTANTS = [
           "let outcome = if head.as_deref().map(Head::decode).and_then(Result::ok).is_some_and(|head| head.version == sending.head.version) {")],
     ),
     (
+        "expiry deletes a record before its pending read goes out",
+        [(WRITER, ".chain(pending)", "")],
+    ),
+    (
         "request records never expire",
         [(WRITER, ".take_while(|(at, _)| *at <= self.now)", ".take_while(|_| false)")],
     ),
@@ -237,6 +280,22 @@ MUTANTS = [
         "a retried commit takes a new request id",
         [(CLIENT, "request.request_id = request_id();\n        let response = self\n            .retry(|mut rpc| {\n                let request = self.request(request.clone());",
           "let response = self\n            .retry(|mut rpc| {\n                let mut request = request.clone();\n                request.request_id = request_id();\n                let request = self.request(request);")],
+    ),
+    (
+        "a listing asks for missing records in name order, once per link",
+        [(QUERY, "needs.sort_unstable(); needs.dedup();", "")],
+    ),
+    (
+        "a cold page reads the rest of the directory",
+        [(VIEW, "limit: *limit,", "limit: usize::MAX,")],
+    ),
+    (
+        "a cached page ends the listing even with a gap ahead",
+        [(CACHE, "if page.len() == limit || end == Bound::Unbounded {", "if true {")],
+    ),
+    (
+        "a partial directory leaves its range index uncharged",
+        [(CACHE, "self.bytes = Self::INDEX_BYTES;", "self.bytes = 0;")],
     ),
     (
         "a resumed listing starts over",
@@ -1129,8 +1188,18 @@ MUTANTS = [
         [(STANDBY, "Err(Denied::Unknown) => Answer::NotWriter {\n                address: self.address(),\n            },", "")],
     ),
     (
+        "the first cold batch reads before its burst is drained",
+        [(WRITER, "self.blocked = Some(Blocked::Pending(reads));", """let reads = self.read_ahead(reads);
+                    let id = self.issue_read(reads, Purpose::Batch);
+                    self.blocked = Some(Blocked::Reading(id));""")],
+    ),
+    (
         "batches queued behind a miss read one at a time",
         [(WRITER, "let reads = self.read_ahead(reads);", "")],
+    ),
+    (
+        "a queued condition overfills a round of reads",
+        [(WRITER, "if wanted.len() == exec::MAX_READS { break; }", "")],
     ),
     (
         "reading ahead runs the whole queue every round",
@@ -1263,6 +1332,16 @@ MUTANTS = [
         "batches queued together go out one group at a time",
         [(WRITER, """self.run_queue();
         self.send_due = true;""", "self.pump();")],
+    ),
+    (
+        "a burst misses submissions queued while it ran",
+        [(ENGINE, "if remaining == 0 || inbox.is_empty() {",
+          "if remaining < BURST || inbox.is_empty() {")],
+    ),
+    (
+        "each addition to a burst gets the whole command budget",
+        [(ENGINE, "inbox.poll_recv_many(&mut cx, burst, remaining)",
+          "inbox.poll_recv_many(&mut cx, burst, BURST)")],
     ),
     (
         "a standby never preloads",
@@ -1472,16 +1551,81 @@ LIONTURTLE_MUTANTS = [
 # `scripts/fdb python3 scripts/mutants --fdb`.
 FDB_MUTANTS = [
     (
+        "a decreasing key joins an increasing run of gets",
+        [(FDB, "b[i].checked_sub(a[i])", "Some(b[i].abs_diff(a[i]))")],
+    ),
+    (
+        "follow-up pages of gets arrive out of order",
+        [(FDB, "results.extend(try_join_all(pages).await?.into_iter().flatten());",
+          "results.extend(try_join_all(pages).await?.into_iter().rev().flatten());")],
+    ),
+    (
+        "a short follow-up page drops its remaining gets",
+        [(FDB, "if got.len() < part.len() {", "if false {")],
+    ),
+    (
+        "a log read stops after the first page",
+        [(FDB, """option = current.next_range(&values);
+            iteration += 1;
+        }
+        Ok(entries)""", """option = None;
+            iteration += 1;
+        }
+        Ok(entries)""")],
+    ),
+    (
+        "a log read leaves off the last version's later chunks",
+        [(FDB, "let version = self.version_of(pair.key())?;", """if entries.len() == limit {
+                    break 'pages;
+                }
+                let version = self.version_of(pair.key())?;""")],
+    ),
+    (
+        "a writer's ordinary transaction cannot read its own writes",
+        [(FDB, "let Some(known) = &self.known else {",
+          """if self.known.is_some() {
+            trx.set_option(TransactionOption::ReadYourWritesDisable).map_err(unavailable)?;
+        }
+        let Some(known) = &self.known else {""")],
+    ),
+    (
+        "an adjoining scan takes keys from a gap",
+        [(FDB, "a.end == b.start", "a.end <= b.start")],
+    ),
+    (
+        "an adjoining scan takes the first key of the next one",
+        [(FDB, "pairs.next_if(|(k, _)| *k < range.end.as_slice())", "pairs.next_if(|(k, _)| *k <= range.end.as_slice())")],
+    ),
+    (
+        "an adjoining scan ends at a page boundary",
+        [(FDB, "if page.more() && last.is_none_or(|key| key < range.end.as_slice()) {", "if false {")],
+    ),
+    (
+        "an adjoining scan loses its limit",
+        [(FDB, "KvRead::Scan { range: a, limit: usize::MAX, }, KvRead::Scan { range: b, limit: usize::MAX, },", "KvRead::Scan { range: a, .. }, KvRead::Scan { range: b, .. },")],
+    ),
+    (
+        "a range of gets accepts another version of the same key",
+        [(FDB, "let found = pairs.next_if(|(k, _)| *k == wanted);",
+          "let found = pairs.next_if(|(k, _)| *k == wanted || (wanted.len() >= 8 && k.get(..wanted.len() - 8) == wanted.get(..wanted.len() - 8)));")],
+    ),
+    (
+        "a range of gets takes the next key for a missing one",
+        [(FDB, "let found = pairs.next_if(|(k, _)| *k == wanted);", "let found = pairs.next();")],
+    ),
+    (
+        "a range of gets counts every key past its page as missing",
+        [(FDB, "if pairs.peek().is_none() && page.more() {", "if false {")],
+    ),
+    (
         "a group after the handle's own declares no read of the head",
         [(FDB, """trx.add_conflict_range(&head, &end, ConflictRangeType::Read)
             .map_err(unavailable)?;""", "let _ = (&head, &end, ConflictRangeType::Read);")],
     ),
     (
         "a group runs at the newest version its handle knows",
-        [(FDB, """let trx = self.latest_trx()?;
-        trx.set_read_version(version);
-        let head = self.tree(&keys::head());""", """let trx = self.latest_trx()?;
-        let _ = version;
+        [(FDB, """trx.set_read_version(version);
+        let head = self.tree(&keys::head());""", """let _ = version;
         let head = self.tree(&keys::head());""")],
     ),
     (

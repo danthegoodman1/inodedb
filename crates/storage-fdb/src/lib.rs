@@ -19,7 +19,7 @@
 #![cfg(feature = "fdb")]
 
 use foundationdb::api::NetworkAutoStop;
-use foundationdb::options::{ConflictRangeType, StreamingMode};
+use foundationdb::options::{ConflictRangeType, StreamingMode, TransactionOption};
 use foundationdb::{Database, FdbError, RangeOption, Transaction};
 use futures_util::future::try_join_all;
 use inodedb_core::keys::{self, KeyRange, KvRead, KvResult, KvWrite, Pairs, WriteSet};
@@ -38,6 +38,13 @@ const LATEST: u8 = 0x02;
 /// How long a writer's handle reuses a read version it knows, well inside
 /// the five seconds FoundationDB keeps old versions readable.
 const REUSE: Duration = Duration::from_secs(1);
+
+/// A range pays for itself over a run of small, nearby reads. Bound each
+/// page and fall back to point reads when too few keys match.
+const MIN_RUN: usize = 16;
+const MAX_RUN: usize = 256;
+const PAGE_BYTES: usize = 64 * 1024;
+const MAX_STEP: u8 = 8;
 
 /// The longest prefix, which with the tree's byte keeps the trait's keys
 /// within FoundationDB's.
@@ -86,6 +93,34 @@ type Wrote = Option<(Vec<u8>, i64, Instant)>;
 
 fn unavailable(error: impl std::fmt::Display) -> StorageError {
     StorageError::Unavailable(error.to_string())
+}
+
+/// Runs contain either increasing gets or adjoining scans. Keep scans
+/// with their own limits separate, since each can skip part of its range.
+fn nearby(left: &KvRead, right: &KvRead) -> bool {
+    match (left, right) {
+        (KvRead::Get(a), KvRead::Get(b)) if a.len() == b.len() => {
+            // An increasing counter can skip a few numbers when files in
+            // several directories were written together. A suffix such as
+            // a version can vary independently. Bound the first differing
+            // byte and let the page limit bound the intervening records.
+            let Some(i) = a.iter().zip(b).position(|(x, y)| x != y) else {
+                return false;
+            };
+            matches!(b[i].checked_sub(a[i]), Some(1..=MAX_STEP))
+        }
+        (
+            KvRead::Scan {
+                range: a,
+                limit: usize::MAX,
+            },
+            KvRead::Scan {
+                range: b,
+                limit: usize::MAX,
+            },
+        ) => a.start < a.end && a.end == b.start && b.start < b.end,
+        _ => false,
+    }
 }
 
 impl Fdb {
@@ -211,6 +246,10 @@ impl Fdb {
     /// declared read makes any commit to the head since then conflict.
     fn trx_after(&self, version: i64) -> Result<Transaction, StorageError> {
         let trx = self.latest_trx()?;
+        // Only commit_group uses this transaction. It issues no reads, so
+        // the client needn't index mutations for later reads in the group.
+        trx.set_option(TransactionOption::ReadYourWritesDisable)
+            .map_err(unavailable)?;
         trx.set_read_version(version);
         let head = self.tree(&keys::head());
         let mut end = head.clone();
@@ -238,6 +277,119 @@ impl Fdb {
                 .map(|(key, value)| (key[strip..].to_vec(), value))
                 .collect()
         })
+    }
+
+    /// Send independent reads together, including any explicit scans.
+    async fn individual(
+        &self,
+        trx: &Transaction,
+        reads: &[KvRead],
+    ) -> Result<Vec<KvResult>, StorageError> {
+        try_join_all(reads.iter().map(|read| async {
+            Ok(match read {
+                KvRead::Get(key) => KvResult::Get(
+                    trx.get(&self.tree(key), true)
+                        .await
+                        .map_err(unavailable)?
+                        .map(|value| value.to_vec()),
+                ),
+                KvRead::Scan { range, limit } => {
+                    KvResult::Scan(self.scan(trx, range, *limit, true).await?)
+                }
+            })
+        }))
+        .await
+    }
+
+    /// Match one range page to the reads it answers in full. If the page
+    /// ends mid-scan, retry that scan and the rest in parallel, so a long
+    /// scan never makes the others wait for all its pages.
+    async fn read_run(
+        &self,
+        trx: &Transaction,
+        reads: &[KvRead],
+    ) -> Result<Vec<KvResult>, StorageError> {
+        if reads.len() < MIN_RUN {
+            return self.individual(trx, reads).await;
+        }
+        let mut results = self.read_page(trx, reads, reads.len()).await?;
+        let rest = &reads[results.len()..];
+        if rest.is_empty() {
+            return Ok(results);
+        }
+        // Interleaved keys (for example older values) can fill the first
+        // page well before the end. Its yield estimates how many gets
+        // another page can answer. Make at most one more round of pages,
+        // all in parallel, then finish any stragglers individually.
+        if matches!(reads[0], KvRead::Get(_)) && results.len() >= MIN_RUN && rest.len() >= MIN_RUN {
+            let pages = rest.chunks(results.len()).map(|part| async move {
+                let mut got = self.read_page(trx, part, reads.len()).await?;
+                if got.len() < part.len() {
+                    got.extend(self.individual(trx, &part[got.len()..]).await?);
+                }
+                Ok::<_, StorageError>(got)
+            });
+            results.extend(try_join_all(pages).await?.into_iter().flatten());
+        } else {
+            results.extend(self.individual(trx, rest).await?);
+        }
+        Ok(results)
+    }
+
+    /// The prefix of a run answered in full by a single bounded page.
+    async fn read_page(
+        &self,
+        trx: &Transaction,
+        reads: &[KvRead],
+        rows: usize,
+    ) -> Result<Vec<KvResult>, StorageError> {
+        let mut option = match (&reads[0], &reads[reads.len() - 1]) {
+            (KvRead::Get(first), KvRead::Get(last)) => RangeOption {
+                limit: Some(rows),
+                ..RangeOption::from(self.tree(first)..=self.tree(last))
+            },
+            (KvRead::Scan { range: first, .. }, KvRead::Scan { range: last, .. }) => {
+                RangeOption::from(self.tree(&first.start)..self.tree(&last.end))
+            }
+            _ => unreachable!("a run never mixes gets and scans"),
+        };
+        option.target_bytes = PAGE_BYTES;
+        option.mode = StreamingMode::WantAll;
+        let mut results = Vec::with_capacity(reads.len());
+        {
+            let page = trx.get_range(&option, 1, true).await.map_err(unavailable)?;
+            let strip = self.prefix.len() + 1;
+            let last = page.last().map(|pair| &pair.key()[strip..]);
+            let mut pairs = page
+                .iter()
+                .map(|p| (&p.key()[strip..], p.value()))
+                .peekable();
+            for read in reads {
+                match read {
+                    KvRead::Get(wanted) => {
+                        let wanted = wanted.as_slice();
+                        while pairs.next_if(|(k, _)| *k < wanted).is_some() {}
+                        if pairs.peek().is_none() && page.more() {
+                            break;
+                        }
+                        let found = pairs.next_if(|(k, _)| *k == wanted);
+                        results.push(KvResult::Get(found.map(|(_, value)| value.to_vec())));
+                    }
+                    KvRead::Scan { range, .. } => {
+                        // A key at the exclusive end belongs to the next scan.
+                        if page.more() && last.is_none_or(|key| key < range.end.as_slice()) {
+                            break;
+                        }
+                        let mut part = Vec::new();
+                        while let Some((k, v)) = pairs.next_if(|(k, _)| *k < range.end.as_slice()) {
+                            part.push((k.to_vec(), v.to_vec()));
+                        }
+                        results.push(KvResult::Scan(part));
+                    }
+                }
+            }
+        }
+        Ok(results)
     }
 
     /// The newest logged version, or zero.
@@ -323,22 +475,15 @@ impl Storage for Fdb {
 
     async fn snapshot_read(&self, reads: Vec<KvRead>) -> Result<Vec<KvResult>, StorageError> {
         let trx = self.trx().await?;
-        // Every read goes out at once, so a round costs one trip to the
-        // cluster rather than one per key.
-        let results = try_join_all(reads.iter().map(|read| async {
-            Ok(match read {
-                KvRead::Get(key) => KvResult::Get(
-                    trx.get(&self.tree(key), true)
-                        .await
-                        .map_err(unavailable)?
-                        .map(|value| value.to_vec()),
-                ),
-                KvRead::Scan { range, limit } => {
-                    KvResult::Scan(self.scan(&trx, range, *limit, true).await?)
-                }
-            })
-        }))
-        .await;
+        let results =
+            if reads.len() < MIN_RUN || !reads.chunk_by(nearby).any(|r| r.len() >= MIN_RUN) {
+                self.individual(&trx, &reads).await
+            } else {
+                let runs = reads.chunk_by(nearby).flat_map(|r| r.chunks(MAX_RUN));
+                try_join_all(runs.map(|run| self.read_run(&trx, run)))
+                    .await
+                    .map(|parts| parts.into_iter().flatten().collect())
+            };
         // A read version too old to read, among other failures.
         if results.is_err() {
             self.forget();
@@ -403,13 +548,21 @@ impl Storage for Fdb {
         from: Version,
         limit: usize,
     ) -> Result<Vec<(Version, Vec<u8>)>, StorageError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let trx = self.latest_trx()?;
         let (begin, end) = (self.log(from), self.log_end());
         let mut entries: Vec<(Version, Vec<u8>)> = Vec::new();
-        let mut option = Some(RangeOption {
-            mode: StreamingMode::Iterator,
-            ..RangeOption::from((begin.as_slice(), end.as_slice()))
-        });
+        let mut range = RangeOption::from((begin.as_slice(), end.as_slice()));
+        // A standby asks for 256 entries at once. Start with a full page
+        // for a request that large, leaving smaller reads on the iterator.
+        // A byte target allows one entry to span many rows.
+        if limit >= 256 {
+            range.mode = StreamingMode::WantAll;
+            range.target_bytes = 256 * 1024;
+        }
+        let mut option = Some(range);
         let mut iteration = 1;
         // Chunks arrive in order, each entry's together.
         'pages: while let Some(current) = option {

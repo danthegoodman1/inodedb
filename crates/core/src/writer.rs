@@ -481,6 +481,12 @@ struct Outstanding {
     purpose: Purpose,
 }
 
+enum Blocked {
+    /// The first miss is known. Other batches can still join this round.
+    Pending(Vec<Read>),
+    Reading(u64),
+}
+
 #[derive(Debug)]
 struct WaitingQuery {
     token: Token,
@@ -526,7 +532,7 @@ pub struct Writer {
     overlay: Overlay,
     queue: VecDeque<Submitted>,
     /// The read the batch at the queue's front awaits.
-    blocked: Option<u64>,
+    blocked: Option<Blocked>,
     /// The cache's mark when the batch at the queue's front first needed a
     /// read; eviction spares what came after.
     blocked_since: Option<u64>,
@@ -1325,6 +1331,16 @@ impl Writer {
         if self.send_due {
             self.send();
         }
+        // The read goes out here either way. Look ahead here too, so it
+        // includes submissions since the first miss without waiting for more.
+        if !self.queue.is_empty()
+            && let Some(Blocked::Pending(reads)) = &mut self.blocked
+        {
+            let reads = std::mem::take(reads);
+            let reads = self.read_ahead(reads);
+            let id = self.issue_read(reads, Purpose::Batch);
+            self.blocked = Some(Blocked::Reading(id));
+        }
         self.cache.evict(self.spare());
         std::mem::take(&mut self.actions)
     }
@@ -1557,9 +1573,7 @@ impl Writer {
                     self.queue.push_front(sub);
                     let mark = self.cache.mark();
                     self.blocked_since.get_or_insert(mark);
-                    let reads = self.read_ahead(reads);
-                    let id = self.issue_read(reads, Purpose::Batch);
-                    self.blocked = Some(id);
+                    self.blocked = Some(Blocked::Pending(reads));
                 }
             }
         }
@@ -1572,6 +1586,9 @@ impl Writer {
     /// batches before them, so they may need other reads once those apply;
     /// what they fetch now is current all the same.
     fn read_ahead(&mut self, mut reads: Vec<Read>) -> Vec<Read> {
+        if self.queue.len() == 1 || reads.len() >= exec::MAX_READS {
+            return reads;
+        }
         let view = Overlaid {
             overlay: &self.overlay,
             base: &self.cache,
@@ -1617,6 +1634,10 @@ impl Writer {
             for read in needs {
                 if wanted.insert(read.clone()) {
                     reads.push(read);
+                    // A single condition can fill the rest of the round.
+                    if wanted.len() == exec::MAX_READS {
+                        break;
+                    }
                 }
             }
         }
@@ -2238,10 +2259,18 @@ impl Writer {
         {
             return Vec::new();
         }
+        // A ready group can go out before drain dispatches the next
+        // batch's read. Protect its request record from the first miss,
+        // just as we do while the read is in flight.
+        let pending = match &self.blocked {
+            Some(Blocked::Pending(reads)) => reads.as_slice(),
+            _ => &[],
+        };
         let fetching: BTreeSet<u128> = self
             .reads
             .values()
             .flat_map(|outstanding| &outstanding.reads)
+            .chain(pending)
             .filter_map(|read| match read {
                 Read::Request(id) => Some(*id),
                 _ => None,
@@ -2438,7 +2467,7 @@ impl Writer {
         match outstanding.purpose {
             Purpose::Startup => {}
             Purpose::Batch => {
-                if self.blocked == Some(id) {
+                if matches!(self.blocked, Some(Blocked::Reading(read)) if read == id) {
                     self.blocked = None;
                 }
                 self.pump();

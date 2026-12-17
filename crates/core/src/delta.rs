@@ -61,6 +61,22 @@ pub fn queued_under(ancestors: &[Ino]) -> impl Iterator<Item = Ino> + '_ {
 
 pub type Links = BTreeSet<(Ino, Name)>;
 
+pub(crate) static NO_LINKS: Links = Links::new();
+
+/// The links are ordered by directory first. Several names in the same
+/// directory give one parent for scope checks, freeing and the feed.
+pub(crate) fn parents(links: &Links) -> impl Iterator<Item = Ino> + '_ {
+    // Equal endpoints prove a single parent, even for a large set.
+    let count = match (links.first(), links.last()) {
+        (Some((first, _)), Some((last, _))) if first == last => 1,
+        _ => links.len(),
+    };
+    let mut previous = None;
+    links.iter().take(count).filter_map(move |&(parent, _)| {
+        (previous.replace(parent) != Some(parent)).then_some(parent)
+    })
+}
+
 /// A free-queue entry a consumer acknowledged: it goes, with the records it
 /// kept.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -174,10 +190,10 @@ impl Delta {
         base.has_entry_outside(dir, also.as_ref().unwrap_or(removed))
     }
 
-    pub fn backptrs(&self, base: &dyn View, ino: Ino) -> Lookup<Links> {
+    pub fn backptrs<'a>(&'a self, base: &'a dyn View, ino: Ino) -> Lookup<&'a Links> {
         match self.links.get(&ino) {
-            Some(change) => Ok(change.after.clone().unwrap_or_default()),
-            None if self.created.contains(&ino) => Ok(Links::new()),
+            Some(change) => Ok(change.after.as_ref().unwrap_or(&NO_LINKS)),
+            None if self.created.contains(&ino) => Ok(&NO_LINKS),
             None => base.backptrs(ino),
         }
     }
@@ -491,7 +507,7 @@ impl View for After<'_> {
         self.delta.has_entry_outside(self.base, dir, removed)
     }
 
-    fn backptrs(&self, ino: Ino) -> Lookup<Links> {
+    fn backptrs(&self, ino: Ino) -> Lookup<&Links> {
         self.delta.backptrs(self.base, ino)
     }
 
@@ -548,6 +564,21 @@ mod tests {
     use super::*;
     use crate::auth::{Grant, Keys};
     use crate::cache::Cache;
+
+    #[test]
+    fn link_parents_are_distinct_and_complete() {
+        let mut links = Links::new();
+        assert_eq!(parents(&links).next(), None);
+        for dir in [3, 5, 7] {
+            for name in [b"a", b"b", b"c"] {
+                links.insert((dir, Name::from(&name[..])));
+            }
+            assert_eq!(
+                parents(&links).collect::<Vec<_>>(),
+                (3..=dir).step_by(2).collect::<Vec<_>>()
+            );
+        }
+    }
 
     fn record(root: Ino) -> KeyRecord {
         KeyRecord {

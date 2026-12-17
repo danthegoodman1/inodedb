@@ -7,7 +7,7 @@ Four machines:
 - **Metal,** for "Devices", "Operations", "Before and after", "Group commit", "Expiring records", "Sustained puts", "Failover" and "Path resolution": a Latitude.sh `f4.metal.medium` (AMD EPYC 4564P, 16 cores and 32 threads in two L3 groups, one NUMA node, 187 GiB) on Ubuntu 24.04 with Linux 6.8, its CPU governor at `performance`. Every store sits on one Micron 7450 NVMe drive (MTFDKCC1T9TFR), which reports no volatile write cache, under XFS. FoundationDB 7.3.79 runs one process per role on the `ssd-2` engine, with single replication and its data on the same drive: coordinator, cluster controller, master, commit proxy, GRV proxy, resolver, log, storage, ratekeeper, data distributor and consistency scan. `scripts/bench/setup` prepares the machine, and `scripts/bench/run` runs the benchmarks, checks that each role holds a process of its own, and records them in `fdb-roles.txt`. Every metal table comes from one sitting of about three hours. Each backend runs in its own process: in one process, whichever backend ran second lost up to 3%. Controls after the sitting stayed within 3% of its start on stats and within 5% on puts.
 - **EC2,** for "Network storage" and "Idle states": an i7ie.6xlarge (Intel Xeon Platinum 8559C, 24 vCPUs, 192 GiB) on Ubuntu 24.04 with Linux 7.0, with a gp3 volume provisioned at gp3's maximum of 80,000 IOPS and 2,000 MiB/s. Those runs predate the lionturtle backend. Its speed varies between sittings: on the same code and kernel, two instances launched later that day ran about 15% slower across the board, and path resolution, which touches neither disk nor network, 34% slower. So compare numbers only within one sitting on one machine.
 - **A Mac** for "Footprint" and "Freeing a subtree", which measure memory and CPU, and beside metal in "Path resolution": an Apple M3 Max (16 cores, 128 GB) on macOS 26.6.
-- **A Linux desktop** for "Revocation", "Detaching beside many keys" and "Freeing and claiming across tenants", which measure CPU and count reads, "What FoundationDB charges small keys", which counts, and the key rows of "Footprint": an Intel Core Ultra 9 285 (24 cores, 125 GiB) on Ubuntu 26.04 with Linux 7.0. The Footprint rows it shares with the Mac match byte for byte.
+- **A Linux desktop** with an Intel Core Ultra 9 285 (24 cores, 125 GiB) on Ubuntu 26.04 with Linux 7.0 for "Bursts on FoundationDB", "Nearby keys on FoundationDB", "Hardlink batches on FoundationDB", "Log batches on FoundationDB", "Conditional writes on FoundationDB", "Files at different versions on FoundationDB", "Short listings on FoundationDB", "Shared conditions on FoundationDB", "Replacing linked files on FoundationDB", "Old values on FoundationDB", "Interleaved directories on FoundationDB", "Cold bursts on FoundationDB", "Revocation", "Detaching beside many keys", "Freeing and claiming across tenants", "What FoundationDB charges small keys" and the key rows of "Footprint". The Footprint rows it shares with the Mac match byte for byte.
 
 Every run uses a release build.
 
@@ -146,6 +146,391 @@ Each client commits one 100-byte file per batch into its own directory, waiting 
 - With one batch per group, every batch waits for its own durable commit, so 128 clients get at most 1.7 times one client's throughput.
 - At 128 clients, grouping multiplies FoundationDB's throughput by 30, SQLite's by 3.3, and RocksDB's and lionturtle's by 2.4, since a sync there takes 24 µs and the device no longer sets the pace.
 - At 128 clients, grouped commits reach 45,000 batches a second on lionturtle, 40,000 on RocksDB, 30,000 on SQLite and 29,000 on FoundationDB.
+
+## Bursts on FoundationDB
+
+```console
+scripts/fdb cargo run --release -p inodedb-tests --example bursts --features fdb -- 5 16
+```
+
+One Rust client on one connection creates 100-byte files. It waits for every answer before starting the next burst. All writes in a burst are ready together. Each latency runs from that instant through building the requests to the individual reply. The benchmark checks every outcome and the number of committed versions. Batches per storage transaction come from the changes in the head's version and beat, including any background commits in the beat.
+
+The Linux desktop ran FoundationDB 7.3.79 in a container with one process, single replication and the memory storage engine, with 4 GiB available to storage. The server ran on two threads and the client on one. Each cell is the median of three five-second passes, alternating the same benchmark on `79ad264` and `6aa4a3c`, each pass on fresh prefixes.
+
+| Server | Requests per burst | Puts per request | Files/s | Batches/s | Batches per storage transaction | p50 ms | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `79ad264` | 1 | 1 | 346 | 346 | 1.00 | 2.754 | 5.376 |
+| `6aa4a3c` | 1 | 1 | 343 | 343 | 1.00 | 2.757 | 5.729 |
+| `79ad264` | 16 | 1 | 2,614 | 2,614 | 8.00 | 5.922 | 8.803 |
+| `6aa4a3c` | 16 | 1 | 4,630 | 4,630 | 15.65 | 3.302 | 5.991 |
+| `79ad264` | 1 | 16 | 5,121 | 320 | 1.00 | 2.999 | 6.024 |
+| `6aa4a3c` | 1 | 16 | 4,983 | 311 | 1.00 | 3.002 | 6.388 |
+
+The connection was still queuing requests when the engine took the first ones. On `79ad264` a burst of 16 independent requests averaged two storage commits. Checking the queue again as the writer works usually fits them into one, with no timer. For that same workload, throughput rose 77% and median latency fell 44%. Each request still has its own request id, version and log entry.
+
+The larger gain comes from having work ready together. Against one put at a time on `6aa4a3c`, 16 independent requests gave 13.5 times the throughput for 0.55 ms more at the median. One batch of 16 puts gave 14.5 times the file rate for 0.25 ms more, with one request id and one version for all 16 files. Waiting for more writes to arrive would add that wait to latency.
+
+Continuous writes already collect behind the commit in flight. In the `ops` benchmark at 64 clients on the same cluster, the median rate across five passes went from 8,928 to 8,840 puts/s and p50 from 6.58 to 6.62 ms. The median p99 rose from 14.72 to 15.98 ms, with no consistent direction. In the first three passes of two seconds each, p99 ranged from 13.98 to 32.12 ms before and 15.98 to 17.83 ms after. In two more passes of seven seconds each, reversing which build went first, the ranges were 14.10 to 16.50 ms before and 13.57 to 14.11 ms after.
+
+## Nearby keys on FoundationDB
+
+```console
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example nearby
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example nearby -- 6 1
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example nearby -- 6 16
+```
+
+The Linux desktop ran FoundationDB 7.3.79 with one process, single replication and the memory engine with 6 GiB for storage. The baseline is the burst change above, `6aa4a3c`, with the same example copied in. Each cell is the median of three runs per build, reversing the order on the second pair, with a fresh store each run and ten seconds between runs.
+
+The first command creates 100 directories of 1,000 files of 100 bytes each. A writer's storage handle with a known read version fetches 1,000 consecutive inode records per snapshot. The three API passes each start a new server without preload. One client stats every file by path, lists each directory with values, then creates another 1,000 files per directory. Each sample covers a whole directory, including the durable commit for the creates.
+
+| Work per call | Files/s before | Files/s after | Throughput | p50 ms before → after | p99 ms before → after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1,000 gets in `snapshot_read` | 286,921 | 5,329,317 | 18.57× | 3.472 → 0.181 | 3.941 → 0.397 |
+| 1,000 paths in `stat_many` | 121,580 | 542,206 | 4.46× | 8.215 → 1.839 | 8.994 → 2.231 |
+| 1,000 files in `list_with_values` | 119,051 | 551,567 | 4.63× | 8.382 → 1.801 | 9.003 → 2.117 |
+| 1,000 creates in one commit | 38,540 | 45,005 | 1.17× | 23.704 → 21.829 | 49.324 → 26.857 |
+
+The backend used to send 1,000 point reads in parallel. Now four range requests usually suffice for those inode records. Runs of at least 16 nearby gets share a page for up to 256 keys with a 64 KiB byte target. If an intervening key or large value fills the page, the remaining keys cost another round of point reads on the same transaction. Scattered keys and single gets still use point reads. The speedup applies to the storage work in a dense snapshot. The API also resolves paths, fills the cache and encodes replies, and a create still waits for its commit.
+
+In a separate check with `bursts` above, also three passes per build, 16 independent puts went from 4,488 to 4,555 batches/s, p50 from 3.347 to 3.268 ms and p99 from 6.253 to 6.038 ms. One batch of 16 puts went from 5,037 to 5,049 files/s, p50 from 2.997 to 2.981 ms and p99 from 5.932 to 6.655 ms. Disk sync times varied across runs. A single put's p99 ranged from 4.445 to 36.596 ms before and from 5.369 to 5.828 ms after.
+
+### Writes alongside storage reads
+
+The next two commands keep one gRPC client creating 100-byte files, one durable put at a time. In the same process, one or 16 readers loop over 20 directories of 1,000 files, fetching each directory's 1,000 consecutive inode records directly through `Storage::snapshot_read` at the latest read version. Each reader waits for its results before asking again. The readers bypass the server cache and share the FoundationDB client with the writer. The server and the benchmark each have two threads. Each cell is the median of three six-second passes per build, reversing the order on the second pair.
+
+| Readers | Operation | Rate/s before | Rate/s after | p50 ms before → after | p99 ms before → after |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | Inode records | 235,953 | 4,170,921 | 4.098 → 0.226 | 6.027 → 0.362 |
+| 1 | Puts | 234 | 341 | 4.154 → 2.801 | 8.744 → 5.312 |
+| 16 | Inode records | 185,186 | 10,239,191 | 85.816 → 1.546 | 121.463 → 2.439 |
+| 16 | Puts | 26 | 253 | 31.057 → 3.856 | 88.250 → 7.184 |
+
+Read rates count records and read latencies cover 1,000 records. With 16 readers competing for the FoundationDB client, puts rose 9.7×. The three passes delivered 26 puts/s each before, and 253, 255 and 181 after. This workload deliberately saturates the storage read path. Cached reads never reach it, and the write-only controls above show little change at 16 puts per burst.
+
+Two more pairs ran for 20 seconds per build with 16 readers (`-- 20 16`). The new build went first in the first pair, partly overlapping the workspace tests. Writes went from 24 to 225 puts/s, p99 from 92.489 to 10.308 ms. With the tests finished and the baseline going first, writes went from 25 to 268 puts/s, p99 from 90.236 to 5.719 ms.
+
+### Adjoining scans on FoundationDB
+
+```console
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example nearby -- --links
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example nearby -- --links 6 16
+```
+
+Changing a file can require finding all its names. On a cold cache the writer asks for one scan of the file's back-pointers per inode. The earlier change (`a8d50d5`) grouped point reads but still sent these scans individually. Adjoining scans with no limit now share the first page, with the same 256-read cap and 64 KiB byte target. A scan that crosses the page boundary runs again in full alongside the remaining scans.
+
+On the same Linux desktop with FoundationDB 7.3.79, one process, single replication and an 8 GiB memory storage engine, the first command uses the same 100 directories and 1,000 files per directory as above. Each file has one name. The storage pass reads all 1,000 link sets per snapshot. Each gRPC pass starts a fresh server without preload, then changes modes, replaces 100-byte values or unlinks files in batches of 1,000. Only the one client runs. Each cell is the median of three runs with the same example on fresh prefixes.
+
+| Work per call | Files/s at `a8d50d5` | Files/s with adjoining scans | p50 ms before → after | p99 ms before → after |
+| --- | ---: | ---: | ---: | ---: |
+| 1,000 link scans | 208,376 | 4,646,535 | 4.774 → 0.210 | 5.620 → 0.360 |
+| 1,000 mode changes | 66,517 | 96,259 | 14.687 → 10.213 | 23.032 → 22.857 |
+| 1,000 replacements | 35,866 | 47,349 | 25.071 → 20.964 | 51.627 → 27.174 |
+| 1,000 unlinks | 28,749 | 32,757 | 31.388 → 27.265 | 69.587 → 50.982 |
+
+The second command uses the 16-reader stress test above with back-pointer scans in place of inode gets. Across three six-second runs per build, reversing the order on the second pair, storage readers went from 148,291 to 9,917,020 files/s. The one gRPC writer went from 27 to 250 puts/s (9.26×), p50 from 30.783 to 3.875 ms and p99 from 82.356 to 7.282 ms. This comparison isolates scan contention. The cold API passes above put the gain for writes alone at 14% to 45%.
+
+### Write-only groups on FoundationDB
+
+```console
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example ops -- 5 fdb put
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example nearby -- --links 15 16
+```
+
+A group following the writer's own head uses an explicit conflict range and never reads its writes. Setting `ReadYourWritesDisable` on that transaction saves the client the cost of indexing those writes. The three cold passes above also ran a third build with this option on top of the adjoining scans change (`981615c`). Each row shows the extra gain from the option alone.
+
+| Work per call | Files/s at `981615c` | Files/s with option | p50 ms before → after | p99 ms before → after |
+| --- | ---: | ---: | ---: | ---: |
+| 1,000 mode changes | 96,259 | 100,414 | 10.213 → 9.806 | 22.857 → 22.974 |
+| 1,000 replacements | 47,349 | 56,024 | 20.964 → 17.525 | 27.174 → 23.380 |
+| 1,000 unlinks | 32,757 | 34,751 | 27.265 → 24.178 | 50.982 → 48.116 |
+
+With both changes, cold replacements gained 56% over `a8d50d5`. One 15-second run per build of the 16-reader link stress test, starting with the new build, measured 27 → 262 puts/s, p50 of 31.147 → 3.613 ms and p99 of 74.122 → 8.212 ms.
+
+Continuous 100-byte creates varied more. Two preliminary two-second runs of the new build overlapped other test clusters starting up and saw p99 of 67 and 218 ms at 64 clients. FoundationDB logged a 205 ms disk sync. We repeated the test in isolation on a fresh cluster for five seconds per client count, three times per build. Medians against `a8d50d5` were 192 → 206 puts/s at one client and 8,224 → 8,525 at 64. At 64 clients p50 went from 6.736 to 6.840 ms and p99 from 13.757 to 13.735 ms. Rates on the new build ranged from 5,648 to 9,881 puts/s, so these runs establish no clear speedup for small writes alone.
+
+A longer check of the option alone ran `ops` for 12 seconds per client count on `981615c` and then with the option. One client measured 349 → 343 puts/s and p99 of 4.411 → 5.600 ms. At 64 clients the figures were 8,392 → 8,146 puts/s and 18.869 → 17.344 ms.
+
+## Hardlink batches on FoundationDB
+
+```console
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example hardlinks -- 2048 20 2048
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example hardlinks -- 2048 20 1
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example hardlinks -- 8192 6 1
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example hardlinks -- 1024 20 1 8192
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example hardlinks -- 1024 20 1 16384
+```
+
+One gRPC client adds names for existing files, renames those names into a second directory and unlinks them. Each step is one commit. The arguments give the names per commit, repetitions, source files and extra names already in place. Setup and the final link count check run outside the timing. Latencies cover building a whole batch through its reply. No other clients run.
+
+Previously each edit copied the file's current link set. A batch now keeps the original names and edits one working copy per file. This change is in the core shared by all backends. These measurements used the Linux desktop and single-process FoundationDB 7.3.79 cluster with the 8 GiB memory engine described above. Cells are medians of three passes per build against `47e89c1`, alternating the order of each pair, using the same example and fresh prefixes.
+
+| Names per batch | Source files | Extra names | Operation | Ops/s before → after | Batch p50 ms before → after |
+| ---: | ---: | ---: | --- | ---: | ---: |
+| 2,048 | 2,048 | 0 | Link | 75,883 → 79,569 | 26.940 → 25.531 |
+| 2,048 | 2,048 | 0 | Rename | 56,433 → 56,360 | 35.745 → 35.796 |
+| 2,048 | 2,048 | 0 | Unlink | 73,206 → 72,710 | 27.814 → 28.017 |
+| 2,048 | 1 | 0 | Link | 52,447 → 104,803 | 38.991 → 18.926 |
+| 2,048 | 1 | 0 | Rename | 27,403 → 58,243 | 74.024 → 34.867 |
+| 2,048 | 1 | 0 | Unlink | 51,635 → 107,263 | 39.500 → 18.910 |
+| 8,192 | 1 | 0 | Rename | 11,564 → 79,873 | 706.623 → 102.934 |
+| 1,024 | 1 | 8,192 | Link | 11,157 → 73,788 | 90.811 → 11.762 |
+| 1,024 | 1 | 16,384 | Link | 6,248 → 85,485 | 165.281 → 11.254 |
+| 1,024 | 1 | 16,384 | Rename | 5,791 → 49,648 | 175.049 → 20.613 |
+| 1,024 | 1 | 16,384 | Unlink | 6,237 → 74,109 | 164.204 → 13.566 |
+
+The largest gains depend on editing many names of one heavily linked file. Adding 1,024 names with 16,384 already present was 13.68× faster. The slowest link batch in each 20-batch pass took a median of 174.591 → 18.629 ms. With one edit per source file the rates stayed within 5% of the baseline.
+
+## Log batches on FoundationDB
+
+```console
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example catchup
+```
+
+A standby asks storage for 256 log entries at a time. FoundationDB's iterator starts with small pages and increases their size as the reader asks for more. For a request of 256 or more entries the backend now asks for a 256 KiB page from the first trip. The entry count still applies to whole versions across pages.
+
+On the same Linux desktop and single-process FoundationDB 7.3.79 cluster, the example commits 16,384 individual 100-byte puts through gRPC, stops the server, then reads that log through `Storage::read_log`. At each width it makes 1,024 calls in version order, returning to the start of the puts as needed. It checks every version. This measures reading the backlog from storage. Applying the entries to the standby and serving live streams from memory are outside the measurement.
+
+Each cell is the median of three runs per build against `5cdec6c` with the same example on fresh prefixes. The new build ran first in the second pair.
+
+| Entries per call | Entries/s before → after | p50 ms before → after | p99 ms before → after |
+| ---: | ---: | ---: | ---: |
+| 1 | 10,535 → 10,488 | 0.092 → 0.094 | 0.128 → 0.113 |
+| 16 | 172,525 → 168,763 | 0.091 → 0.093 | 0.108 → 0.114 |
+| 256 | 943,120 → 1,763,705 | 0.269 → 0.142 | 0.331 → 0.197 |
+
+### Small writes with both changes
+
+```console
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example ops -- 5 fdb put
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example ops -- 10 fdb put
+```
+
+The control compared the hardlink and log changes together against `47e89c1`. Each row gives the median of three runs per build, alternating which ran first and reversing that order for the longer runs. The direction of the difference at 64 clients reversed between the two sets of runs. These results show no consistent gain for continuous 100-byte creates.
+
+| Seconds per client count | Clients | Puts/s before → after | p50 ms before → after | p99 ms before → after |
+| ---: | ---: | ---: | ---: | ---: |
+| 5 | 1 | 331 → 325 | 2.769 → 2.755 | 6.437 → 7.288 |
+| 5 | 64 | 9,768 → 8,958 | 6.283 → 6.964 | 12.514 → 10.831 |
+| 10 | 1 | 343 → 342 | 2.759 → 2.758 | 5.623 → 5.965 |
+| 10 | 64 | 8,482 → 9,142 | 6.555 → 6.370 | 17.725 → 16.470 |
+
+## Conditional writes on FoundationDB
+
+```console
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example puts -- 512 100
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example puts -- 512 50 chain
+```
+
+One gRPC client writes 512 files of 100 bytes in one commit, replaces them in another, then writes a single manifest if all 512 paths are files. Each commit in a pass uses a different directory. The server restarts without preload between passes. The warm control creates each directory immediately before timing the puts into it. With `chain`, each put after the first requires its predecessor to have applied. The manifest always uses `IsFile` checks.
+
+On the Linux desktop with single-process FoundationDB 7.3.79, single replication and an 8 GiB memory engine, each cell is the median of three runs per build, against `b44fe67` with the same example. The order reverses on the second pair. Runs use fresh prefixes and six seconds of idle time before each command. Rates count puts. Latency runs from building a batch through its reply. The manifest row uses the first command. With 50 or 100 samples per pass the reported p99 is the slowest batch.
+
+| Workload | Puts/s before → after | Ratio | Batch p50 ms before → after | Batch p99 ms before → after |
+| --- | ---: | ---: | ---: | ---: |
+| Cold creates in a chain | 4,102 → 53,281 | 12.99× | 120.505 → 8.901 | 248.601 → 12.808 |
+| Cold replacements in a chain | 1,815 → 48,206 | 26.56× | 278.512 → 10.193 | 315.208 → 13.587 |
+| One manifest after 512 file checks | 10.2 → 243.9 | 23.91× | 92.316 → 4.044 | 259.360 → 5.867 |
+| Cold independent creates | 56,995 → 55,214 | 0.97× | 8.680 → 9.214 | 12.394 → 19.169 |
+| Cold independent replacements | 48,556 → 47,843 | 0.99× | 10.110 → 10.262 | 16.162 → 14.063 |
+| Warm creates in a chain | 60,183 → 58,457 | 0.97× | 8.406 → 8.608 | 12.484 → 10.749 |
+| Warm independent creates | 59,700 → 61,168 | 1.02× | 8.386 → 8.168 | 13.188 → 11.229 |
+
+The shared core used to treat an op waiting on a read as skipped, hiding the misses of dependent ops. A list of predicates stopped at its first miss too. The writer now collects misses across both before retrying the batch. In the simulator, 512 cold creates in a chain took 515 → 4 rounds of reads and replacements took 1,539 → 6. One manifest with 512 checks took 1,028 → 6. A failing condition can cause extra reads for work the writer eventually skips. The ops in a batch share a limit of 1,024 reads with queued work.
+
+### Independent puts and run order
+
+```console
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example ops -- 5 fdb put
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example ops -- 10 fdb put
+```
+
+Continuous, independent creates of 100-byte files, three passes per build, alternating which ran first. The five-second runs preceded the final cap on reads of queued conditions. The ten-second runs included the cap and reversed the order. One five-second pass with the change reached only 4,569 puts/s at 64 clients with p99 of 58.520 ms. The three longer passes reached 9,169 to 9,365 puts/s. Neither test shows a large gain for ordinary individual writes.
+
+| Seconds per client count | Clients | Puts/s before → after | p50 ms before → after | p99 ms before → after |
+| ---: | ---: | ---: | ---: | ---: |
+| 5 | 1 | 337 → 319 | 2.758 → 2.774 | 8.549 → 9.656 |
+| 5 | 64 | 9,756 → 8,948 | 6.308 → 6.930 | 9.896 → 11.909 |
+| 10 | 1 | 338 → 350 | 2.759 → 2.766 | 8.213 → 5.278 |
+| 10 | 64 | 9,212 → 9,230 | 6.353 → 6.357 | 16.207 → 14.829 |
+
+Shorter batch trials took 30 samples with `chain` and 20 without. Running them before the five-second controls gave 14.1× for chained creates and 25.8× for chained replacements. Running them two seconds after the ten-second controls gave 8.7× and 24.4×. Independent replacements went from 45,829 to 51,106 puts/s in the first series and from 45,161 to 34,664 in the second. The isolated runs above separate the batch trials from the continuous load.
+
+## Files at different versions on FoundationDB
+
+```console
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example versions
+```
+
+Each of eight directories holds 1,000 files of 100 bytes each. The example submits a separate commit per file, 128 at a time, with names permuted so that name order differs from inode order. A writer's storage handle reads the values of one directory per snapshot in key order. A gRPC client lists one directory with values per request, after warming the directory entries and inode records, with zero value cache. Each pass visits the directories in turn 256 times in all and checks every payload. Rates count values and latencies cover 1,000 values.
+
+The baseline is `159f8d8` with the same example. The middle build allows a changing suffix after the counter in the backend's nearby reads. The last build also sorts and deduplicates the records a listing needs. These runs precede the change to cold directory scans below. Each cell is the median of three runs per build with fresh prefixes on the Linux desktop's single-process FoundationDB 7.3.79 cluster, single replication and an 8 GiB memory engine. The second pass reversed the order of the builds.
+
+| Workload | Baseline | Changing suffix | Changing suffix and key order |
+| --- | ---: | ---: | ---: |
+| Snapshot values/s | 278,852 | 5,190,837 | 5,013,566 |
+| Snapshot p50 / p99 ms | 3.503 / 4.400 | 0.181 / 0.315 | 0.188 / 0.356 |
+| Listing values/s | 213,212 | 210,923 | 711,671 |
+| Listing p50 / p99 ms | 4.663 / 5.482 | 4.725 / 6.225 | 1.379 / 1.813 |
+
+The earlier nearby read required a matching suffix. Files created in one batch share a value version, but files created separately usually broke the run. Relaxing that test helps when keys arrive in order. With names shuffled, the gRPC gain comes when the listing also asks for misses in key order. The server builds its answer in name order. Old versions and large values can still fill a range page early, in which case the remaining keys take another round on the same snapshot.
+
+## Short listings on FoundationDB
+
+```console
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example pages -- 5 4096
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example pages -- 5 32768
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example pages -- 5 131072
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example ops -- 5 fdb put
+```
+
+A gRPC client lists 32 names after a cursor that advances 997 places each call, wrapping before the last page. It checks every name. The mixed pass adds a second client creating 100-byte files in a different directory, waiting for each durable commit. The server starts cold for each pass, with two workers, preload off and a 512 KiB tree cache. The 4,096 names fit in that cache. The two larger directories exceed it. The clients run on a separate runtime in the same process.
+
+The baseline is `159f8d8` plus the benchmark. The other build includes the versioned reads above and the cold listing change. Both used fresh prefixes on the cluster above. Each cell is the median of three five-second runs per build, seven runs for 131,072 files because write latency varied. The build that went first alternated between pairs. Each rate counts completed calls per second, each latency one call. The write-only controls use the standard `ops` benchmark with its usual cache and eight server workers.
+
+| Files | Operation | Calls/s before → after | Ratio | p50 ms before → after | p99 ms before → after |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 4,096 | List alone | 30,919.6 → 29,733.9 | 0.96× | 0.025 → 0.025 | 0.035 → 0.036 |
+| 4,096 | List with puts | 28,565.0 → 30,573.9 | 1.07× | 0.030 → 0.025 | 0.038 → 0.038 |
+| 4,096 | Put with lists | 352.7 → 351.9 | 1.00× | 2.774 → 2.775 | 4.305 → 4.382 |
+| 32,768 | List alone | 97.0 → 11,027.8 | 113.69× | 10.283 → 0.081 | 11.772 → 0.162 |
+| 32,768 | List with puts | 87.5 → 10,045.1 | 114.80× | 11.081 → 0.089 | 28.887 → 0.157 |
+| 32,768 | Put with lists | 180.5 → 344.7 | 1.91× | 5.082 → 2.735 | 10.800 → 6.014 |
+| 131,072 | List alone | 19.1 → 9,357.9 | 489.94× | 48.379 → 0.089 | 157.161 → 0.171 |
+| 131,072 | List with puts | 20.9 → 9,884.3 | 472.93× | 45.958 → 0.088 | 117.861 → 0.153 |
+| 131,072 | Put with lists | 157.0 → 335.7 | 2.14× | 2.953 → 2.731 | 29.914 → 6.913 |
+| | Put alone, 1 client | 333 → 327 | 0.98× | 2.763 → 2.759 | 6.229 → 7.388 |
+| | Put alone, 64 clients | 9,706 → 9,677 | 1.00× | 6.328 → 6.309 | 11.019 → 11.843 |
+
+On a miss the server used to fetch the entire directory. When it exceeded the cache budget the next short listing could pay the same cost again. Now a miss here reads at most 33 names, including the one that tells the server more follow. The cache remembers the bounds it covered. Walking a whole cold directory can take more storage round trips, one per page. The large ratios apply to short listings under cache pressure.
+
+Across the seven largest mixed passes, writes ranged from 73.4 to 167.1/s before and 192.1 to 342.3/s after. The first two passes with the change saw p50 write latency of 4.72 to 4.73 ms and p99 of 19.60 to 22.66 ms. The remaining five saw p50 of 2.72 to 2.73 ms and p99 of 6.42 to 7.70 ms. With no listings, median write latency moved less than 1% and p99 rose in both controls.
+
+## Shared conditions on FoundationDB
+
+```console
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example guards -- 128 100
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example guards -- 2048 12
+```
+
+One gRPC client writes a fresh batch of 100-byte files under a shared `when`. It checks versions of separate input files created in one earlier commit. No operation touches an input. The timed interval includes building the batch and waiting for its durable response. A retry, a change to a checked inode through a hardlink or a change to a name on the path requires a fresh check.
+
+This section and the linked file measurements below compare `6292852` with both core changes using the same examples. Each cell is the median of three runs with fresh prefixes on the Linux desktop's FoundationDB 7.3.79 cluster, one process, single replication and an 8 GiB memory engine. The second pass reversed the order. Latencies cover an entire request. With at most 100 batches per case the reported p99 is the slowest sample in each run.
+
+| Puts | Checks | Puts/s before → after | Ratio | p50 ms | p99 ms |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 0 | 35,050 → 35,311 | 1.01× | 3.554 → 3.529 | 5.295 → 5.039 |
+| 128 | 1 | 34,430 → 33,525 | 0.97× | 3.645 → 3.724 | 5.311 → 5.746 |
+| 128 | 128 | 23,458 → 29,101 | 1.24× | 5.017 → 3.902 | 8.779 → 8.865 |
+| 2,048 | 0 | 61,436 → 59,880 | 0.97× | 33.486 → 34.110 | 35.108 → 36.746 |
+| 2,048 | 1 | 65,890 → 64,221 | 0.97× | 31.055 → 31.030 | 33.501 → 35.754 |
+| 2,048 | 2,048 | 3,730 → 63,791 | 17.10× | 549.041 → 31.869 | 561.140 → 36.060 |
+
+The largest case used to check 4,194,304 versions per batch. Checking 2,048 once and tracking names and inodes removes most of that work. A single ownership check offers little to save.
+
+## Replacing linked files on FoundationDB
+
+```console
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example aliases -- 64 2048 50
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example aliases -- 64 0 100
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example aliases -- 64 0 500
+```
+
+One client under a scoped key alternates replacing 64 files in one batch and checking their versions with one `stat_many` by handle. All names share one directory. The cache holds the link sets. Rates count files in each operation's own timed intervals. Replacing values still records the ancestors of every directory holding each file. Looking up handles still checks the caller's scope.
+
+| Extra names per file | Operation | Files/s before → after | Ratio | p50 ms | p99 ms |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 2,048 | Replace | 3,505 → 18,687 | 5.33× | 14.011 → 3.392 | 39.173 → 4.513 |
+| 2,048 | Stat | 39,823 → 909,131 | 22.83× | 1.543 → 0.065 | 2.100 → 0.157 |
+| 0 | Replace | 18,671 → 18,340 | 0.98× | 3.371 → 3.390 | 6.125 → 6.188 |
+| 0 | Stat | 967,536 → 569,999 | 0.59× | 0.062 → 0.113 | 0.185 → 0.250 |
+
+The short control varied considerably. At 100 rounds, two of three runs after the change saw median stats around 0.11 ms. At 500 rounds one of five baseline runs saw 0.12 ms. In five alternating pairs of 500 rounds, replacements ran at 16,907 → 16,893 files/s (p50 3.469 → 3.450 ms, p99 11.332 → 8.440 ms), and stats at 846,203 → 853,833 files/s (p50 0.065 → 0.064 ms, p99 0.205 → 0.209 ms). That repeat included the subsequent change to FoundationDB reads and an experiment with scheduling cache misses. Both operations here use warm data.
+
+## Old values on FoundationDB
+
+```console
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example versions -- 0
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example versions -- 1
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example versions -- 3
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example versions -- 7
+```
+
+As in “Files at different versions on FoundationDB”, each call reads 1,000 values from one of eight directories. The first argument gives the number of earlier 100-byte values for each file. Each replacement has its own commit. The baseline is `2bcbcbb` with the same workload. The comparison changes only how the backend finishes a short page of gets. This section and the next report median cells of three pairs per workload with the second pair reversed on the same Linux desktop and cluster as “Shared conditions on FoundationDB”.
+
+| Old values | Operation | Values/s before → after | Ratio | p50 ms | p99 ms |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 0 | Snapshot | 5,197,115 → 5,037,443 | 0.97× | 0.179 → 0.186 | 0.404 → 0.341 |
+| 0 | List | 758,456 → 709,760 | 0.94× | 1.316 → 1.407 | 1.553 → 1.727 |
+| 1 | Snapshot | 512,486 → 3,083,780 | 6.02× | 1.916 → 0.312 | 2.371 → 0.500 |
+| 1 | List | 302,614 → 652,305 | 2.16× | 3.101 → 1.507 | 7.749 → 2.101 |
+| 3 | Snapshot | 346,031 → 1,410,865 | 4.08× | 2.873 → 0.687 | 3.520 → 1.007 |
+| 3 | List | 250,063 → 472,235 | 1.89× | 3.992 → 2.122 | 4.545 → 2.705 |
+| 7 | Snapshot | 288,902 → 515,528 | 1.78× | 3.475 → 1.912 | 4.221 → 2.673 |
+| 7 | List | 226,340 → 300,459 | 1.33× | 4.333 → 3.308 | 6.717 → 3.941 |
+
+With one old version a 256-row page can answer about 128 gets. The remaining 128 used to take individual calls. Estimating the next page from the first lets most of the remainder fit in one call. Uneven history can fill a follow-up page early too, costing an extra round trip for the individual gets. Each page keeps the original row limit and a 64 KiB target. Large values and long histories can make the backend fall back immediately.
+
+## Interleaved directories on FoundationDB
+
+```console
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example versions -- 0 1
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example versions -- 0 2
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example versions -- 0 4
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example versions -- 0 8
+```
+
+The second argument gives the number of directories to write in turn. For example, alternating between two means a listing typically wants every second file by inode. Each request reads one directory. Both builds use the follow-up pages above. The first requires the first differing byte of two keys to increase by one. The second is an intermediate build allowing an increase of up to four. The match always checks the entire key.
+
+| Directories | Operation | Values/s before → after | Ratio | p50 ms | p99 ms |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | Snapshot | 5,476,810 → 5,180,636 | 0.95× | 0.176 → 0.177 | 0.318 → 0.332 |
+| 1 | List | 710,234 → 730,698 | 1.03× | 1.404 → 1.362 | 1.706 → 1.655 |
+| 2 | Snapshot | 275,351 → 3,054,587 | 11.09× | 3.495 → 0.308 | 4.323 → 0.536 |
+| 2 | List | 212,901 → 594,773 | 2.79× | 4.634 → 1.649 | 5.723 → 2.163 |
+| 4 | Snapshot | 285,737 → 1,382,057 | 4.84× | 3.487 → 0.703 | 4.004 → 1.137 |
+| 4 | List | 214,219 → 519,152 | 2.42× | 4.588 → 1.907 | 6.003 → 2.245 |
+| 8 | Snapshot | 284,239 → 289,152 | 1.02× | 3.495 → 3.459 | 4.013 → 3.984 |
+| 8 | List | 214,631 → 216,516 | 1.01× | 4.611 → 4.596 | 5.130 → 5.103 |
+
+In another three pairs with no gaps and no history, comparing `2bcbcbb` to both FoundationDB changes together, snapshots ran at 4,993,459 → 5,181,825 values/s and listings at 729,886 → 738,384. The no-history differences varied in both directions.
+
+A second comparison widened the step from four to eight, the setting used in the backend. The workload again interleaves eight directories. To repeat the last two rows, pass `3 8` to `versions`.
+
+| Old values | Operation | Values/s at four → eight | Ratio | p50 ms | p99 ms |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 0 | Snapshot | 286,231 → 609,715 | 2.13× | 3.482 → 1.645 | 3.990 → 2.353 |
+| 0 | List | 218,208 → 339,700 | 1.56× | 4.567 → 2.895 | 5.048 → 3.564 |
+| 3 | Snapshot | 285,550 → 270,198 | 0.95× | 3.489 → 3.673 | 4.034 → 4.012 |
+| 3 | List | 214,932 → 208,096 | 0.97× | 4.645 → 4.798 | 5.141 → 5.272 |
+
+With three old values and eight interleaved directories the page can find only about eight requested values in 256 rows. This costs one speculative read before falling back. Even without old values there was a slow run at a step of eight, with snapshot p99 at 13.558 ms.
+
+## Cold bursts on FoundationDB
+
+```console
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example bursts -- 3 2 cold
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example bursts -- 3 4 cold
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example bursts -- 4 16 cold
+scripts/fdb cargo run --release -p inodedb-tests --features fdb --example bursts -- 4 16
+```
+
+As in “Bursts on FoundationDB”, a single connection submits all requests together and waits for the last response. A cold run restarts with preload off and warms just the root and parent directory. Every new name requires a lookup. The writer now gathers misses from other submissions at dispatch, so the first round can include every batch already queued within the existing bounds. It adds no timer and never holds a ready group for another round of reads.
+
+Medians of three pairs per case on the Linux desktop's single-process FoundationDB 7.3.79 cluster, with fresh prefixes and the second pair reversed. The two- and four-request runs pinned the benchmark to CPUs 0–7 with the cluster otherwise idle. The first response is the minimum elapsed time in a burst, measured from the same start as every other response. The earlier 16-request runs used the default CPU affinity and predate this extra measurement. Each comparison includes the two core changes in `2bcbcbb` and the parallel FoundationDB pages on both sides. For bursts below 16, the two builds used step limits of four and eight respectively. These requests have too few gets to use a range.
+
+| Requests × puts | Files/s before → after | Batches/txn | p50 ms | p99 ms | First p50 ms | First p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Cold, 1 × 1 | 343 → 345 | 1.00 → 1.00 | 2.826 → 2.826 | 4.612 → 4.368 | 2.826 → 2.826 | 4.612 → 4.368 |
+| Cold, 2 × 1 | 354 → 631 | 1.00 → 1.84 | 5.347 → 2.852 | 7.360 → 5.600 | 2.859 → 2.845 | 4.724 → 4.338 |
+| Cold, 1 × 2 | 685 → 687 | 1.00 → 1.00 | 2.832 → 2.836 | 4.554 → 4.554 | 2.832 → 2.836 | 4.554 → 4.554 |
+| Cold, 4 × 1 | 697 → 1,009 | 2.00 → 2.96 | 5.580 → 2.941 | 7.873 → 6.579 | 2.874 → 2.914 | 4.596 → 4.574 |
+| Cold, 16 × 1 | 2,588 → 2,601 | 8.00 → 8.00 | 5.978 → 5.918 | 8.617 → 8.259 | — | — |
+| Warm, 16 × 1 | 4,723 → 4,709 | 15.76 → 15.74 | 3.245 → 3.252 | 5.755 → 5.861 | — | — |
+
+How many callers gain depends on how many submissions have reached the writer. With sixteen cold requests, the first read typically left before all sixteen arrived, and the burst still took two commits. A separate experiment held a ready group for one more round of name lookups. That raised throughput from 2,591 to 4,584 files/s but increased first-response p50 from 2.955 to 3.301 ms and p99 from 5.285 to 5.502 ms. The writer keeps sending ready groups immediately.
+
+In a separate control, `ops 7 fdb put` on `6292852` and the build with the shared conditions, linked file lookups and parallel pages gave 336 → 336 puts/s at one client (p50 2.763 → 2.762 ms, p99 6.680 → 6.335 ms) and 8,731 → 8,694 at 64 clients (p50 7.006 → 7.007 ms, p99 13.408 → 13.045 ms). Those runs preceded the wider steps and cold burst change.
 
 ## Expiring records
 
@@ -328,6 +713,8 @@ What state costs. Log and storage bytes come from the harness's writer over the 
 | Inode record | 247 | 250 |
 | Empty directory | 188 | 570 |
 | Directory of one 7-byte name | 651 | 657 |
+| Directory with one cached range | 1,111 | 1,823 |
+| Disjoint range with one name | 163 | 229 |
 | 7-byte name in a large directory | 86 | 87 |
 | File's one link, by a 7-byte name | 446 | 447 |
 | Empty value | 188 | 200 |

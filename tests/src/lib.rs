@@ -23,9 +23,10 @@ pub const KEY: &str = "0000000000000001.0123456789abcdef";
 macro_rules! api_conformance {
     ($make:expr) => {
         $crate::api_conformance!(@tests $make;
-            puts_and_reads, every_op, every_condition, conditions_skip_and_cascade, all_or_nothing_aborts,
+            puts_and_reads, every_op, every_condition, conditions_skip_and_cascade,
+            cold_conditions_preserve_the_first_failure, all_or_nothing_aborts,
             when_fences_the_batch, renaming_moves_a_subtree, listings_page_by_count,
-            listings_page_by_bytes, listings_filter, many_reads_chunk, refuses_bad_requests,
+            listings_page_by_bytes, listings_filter, cold_pages_follow_edits, many_reads_chunk, refuses_bad_requests,
             retries_answer_once, reused_request_ids_are_refused, versions_advance, concurrent_commits_all_apply,
             durable_across_restart, hard_links_count, values_hold_to_the_limit,
             responses_fit_default_limits, lost_answers_apply_once, cut_listings_resume,
@@ -447,6 +448,50 @@ pub async fn conditions_skip_and_cascade<B: Backend>(backend: &mut B) {
     assert_eq!(&db.read("x/i").await.expect("reads").value[..], b"4");
 }
 
+pub async fn cold_conditions_preserve_the_first_failure<B: Backend>(backend: &mut B) {
+    let Fixture { store, server, db } = fresh(backend).await;
+    assert!(
+        db.commit([Op::put("file", "old"), Op::mkdir("dir")])
+            .await
+            .expect("setup")
+            .all_applied()
+    );
+    server.stop().await;
+    for atomic in [true, false] {
+        let Fixture { server, db, .. } = start(store.clone()).await;
+        db.stat("").await.expect("warm root");
+        let mut batch = db.batch();
+        if atomic {
+            batch = batch.all_or_nothing();
+        }
+        let first = batch.push(Op::put("prefix", "new").create());
+        // The last check fails from cache. The earlier failure needs a read.
+        let failed = batch.push(
+            Op::put("manifest", "new")
+                .if_applied(first)
+                .if_(Cond::is_file("file"))
+                .if_(Cond::is_file("dir"))
+                .if_(Cond::is_file("")),
+        );
+        let next = batch.push(Op::put("file", "wrong").if_applied(failed));
+        batch.push(Op::mkdir("suffix").if_applied(next));
+        let result = batch.commit().await.expect("commit");
+        assert_eq!(result.committed, !atomic);
+        assert_eq!(result.applied(first), !atomic);
+        assert_eq!(result.outcomes[1], Outcome::Skipped(Skip::Cond(2)));
+        let skip = if atomic { Skip::Aborted } else { Skip::Cond(0) };
+        assert_eq!(
+            result.outcomes[2..],
+            [Outcome::Skipped(skip), Outcome::Skipped(skip)]
+        );
+        assert_eq!(fs(db.stat("manifest").await), FsError::NotFound);
+        assert_eq!(fs(db.stat("suffix").await), FsError::NotFound);
+        assert_eq!(&db.read("file").await.expect("file").value[..], b"old");
+        assert!(db.check().await.expect("checks").problems.is_empty());
+        server.stop().await;
+    }
+}
+
 pub async fn all_or_nothing_aborts<B: Backend>(backend: &mut B) {
     let Fixture {
         db,
@@ -490,6 +535,41 @@ pub async fn when_fences_the_batch<B: Backend>(backend: &mut B) {
     let mut current = db.batch().when(Cond::version_is("owner", owner));
     current.push(Op::mkdir("z"));
     assert!(current.commit().await.expect("commits").all_applied());
+
+    // The first op changes what the batch condition sees for the second.
+    let mut handoff = db
+        .batch()
+        .when(Cond::is_dir("z"))
+        .when(Cond::version_is("owner", owner));
+    handoff.push(Op::put("owner", "next"));
+    handoff.push(Op::mkdir("stale"));
+    let result = handoff.commit().await.expect("commits");
+    assert!(result.outcomes[0].applied());
+    assert_eq!(result.outcomes[1], Outcome::Skipped(Skip::When(1)));
+    assert_eq!(fs(db.stat("stale").await), FsError::NotFound);
+
+    let link = db
+        .commit([Op::link("owner", "alias")])
+        .await
+        .expect("links");
+    let mut batch = db
+        .batch()
+        .when(Cond::is_dir("z"))
+        .when(Cond::version_is("owner", link.version));
+    batch.push(Op::put("z/first", "ok"));
+    batch.push(Op::put("alias", "last"));
+    batch.push(Op::mkdir("late"));
+    batch.push(Op::mkdir("later"));
+    let result = batch.commit().await.expect("commits");
+    assert!(result.outcomes[..2].iter().all(Outcome::applied));
+    assert_eq!(
+        &result.outcomes[2..],
+        &[
+            Outcome::Skipped(Skip::When(1)),
+            Outcome::Skipped(Skip::When(1))
+        ]
+    );
+    assert_eq!(fs(db.stat("later").await), FsError::NotFound);
 }
 
 pub async fn renaming_moves_a_subtree<B: Backend>(backend: &mut B) {
@@ -532,13 +612,15 @@ pub async fn renaming_moves_a_subtree<B: Backend>(backend: &mut B) {
 }
 
 pub async fn listings_page_by_count<B: Backend>(backend: &mut B) {
+    let Fixture { db, server, store } = fresh(backend).await;
+    db.commit([Op::mkdir("big")]).await.expect("commits");
+    puts(&db, "big", 2500, |index| Bytes::from(format!("v{index}"))).await;
+    server.stop().await;
     let Fixture {
         db,
         server: _server,
         ..
-    } = fresh(backend).await;
-    db.commit([Op::mkdir("big")]).await.expect("commits");
-    puts(&db, "big", 2500, |index| Bytes::from(format!("v{index}"))).await;
+    } = start(store).await;
     let listing = db.list("big").await.expect("lists");
     let expected: Vec<String> = (0..2500).map(|index| format!("f{index:05}")).collect();
     assert_eq!(names(&listing), expected, "every entry once, in name order");
@@ -629,6 +711,65 @@ pub async fn listings_filter<B: Backend>(backend: &mut B) {
     );
     assert_eq!(fs(db.list("l/apple").await), FsError::NotDir);
     assert_eq!(fs(db.list("missing").await), FsError::NotFound);
+}
+
+pub async fn cold_pages_follow_edits<B: Backend>(backend: &mut B) {
+    let Fixture { db, server, store } = fresh(backend).await;
+    assert!(
+        db.commit([Op::mkdir("d"), Op::put("d/az", "z"), Op::put("d/a", "a")])
+            .await
+            .expect("commits")
+            .all_applied()
+    );
+    assert!(
+        db.commit([
+            Op::put("d/ab", "b"),
+            Op::link("d/az", "d/ax"),
+            Op::put("d/b", "other")
+        ])
+        .await
+        .expect("commits")
+        .all_applied()
+    );
+    server.stop().await;
+    let Fixture {
+        db,
+        server: _server,
+        ..
+    } = start(store).await;
+    let page = List {
+        prefix: Some(Bytes::from_static(b"a")),
+        limit: 2,
+        values: true,
+        ..List::default()
+    };
+    let first = db.list_with("d", &page).await.expect("first");
+    assert_eq!(names(&first), ["a", "ab"]);
+    assert_eq!(first.entries[1].value.as_deref(), Some(&b"b"[..]));
+    assert!(
+        db.commit([
+            Op::unlink("d/ax"),
+            Op::rename("d/ab", "d/ay"),
+            Op::link("d/az", "d/ac")
+        ])
+        .await
+        .expect("edit")
+        .all_applied()
+    );
+    let rest = List {
+        after: Some(Bytes::from_static(b"ab")),
+        limit: 0,
+        ..page
+    };
+    let next = db.list_with("d", &rest).await.expect("tail");
+    assert_eq!(names(&next), ["ac", "ay", "az"]);
+    for (entry, expected) in next.entries.iter().zip(["z", "b", "z"]) {
+        assert_eq!(entry.value.as_deref(), Some(expected.as_bytes()));
+    }
+    assert_eq!(
+        names(&db.list("d").await.expect("all")),
+        ["a", "ac", "ay", "az", "b"]
+    );
 }
 
 pub async fn many_reads_chunk<B: Backend>(backend: &mut B) {
@@ -1012,6 +1153,22 @@ pub async fn hard_links_count<B: Backend>(backend: &mut B) {
     db.commit([Op::unlink("f")]).await.expect("commits");
     let g = db.read("d/g").await.expect("reads");
     assert_eq!((&g.value[..], g.inode.nlink), (&b"shared"[..], 1));
+    let commit = db
+        .commit([
+            Op::link("d/g", "a"),
+            Op::link("a", "b"),
+            Op::rename("a", "c"),
+            Op::unlink("d/g"),
+        ])
+        .await
+        .expect("commits");
+    assert!(commit.all_applied());
+    for path in ["b", "c"] {
+        let inode = db.stat(path).await.expect("stats");
+        assert_eq!(inode.handle, f.handle);
+        assert_eq!(inode.nlink, 2);
+    }
+    assert!(db.check().await.expect("checks").problems.is_empty());
     let commit = db.commit([Op::link("d", "e")]).await.expect("commits");
     assert_eq!(
         commit.outcomes[0],

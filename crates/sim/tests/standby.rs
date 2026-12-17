@@ -111,6 +111,73 @@ fn a_standby_answers_reads_at_a_version_and_sends_the_rest_on() {
 }
 
 #[test]
+fn a_standby_rechecks_the_gap_after_an_inflight_page_loses_names() {
+    use inodedb_core::keys::KvRead;
+    use inodedb_core::writer::Action;
+
+    let mut h = Harness::with(inodedb_storage::Memory::new(), config());
+    h.ops([
+        mkdir("d"),
+        put("d/a", ""),
+        put("d/b", ""),
+        put("d/c", ""),
+        put("d/d", ""),
+        put("d/e", ""),
+    ]);
+    let mut follower = Follower::new(config(), h.now);
+    run(&h, &mut follower);
+    let trusted = Caller::Trusted(h.root);
+    let target = Target::Path(p("d"));
+    follower.query(1, trusted, Query::Stat(target.clone()), h.writer.version());
+    run(&h, &mut follower);
+    follower.query(
+        2,
+        trusted,
+        Query::List {
+            target,
+            after: None,
+            prefix: None,
+            limit: 2,
+            budget: usize::MAX,
+            attrs: false,
+            values: false,
+        },
+        h.writer.version(),
+    );
+    let actions = follower.drain();
+    let [Action::Read { id, reads }] = actions.as_slice() else {
+        panic!("page read")
+    };
+    assert!(matches!(reads.last(), Some(KvRead::Scan { limit: 3, .. })));
+    let old = h.storage.read_now(reads);
+    // The log passes the old scan while it is in flight. The new name z
+    // must not take the place of d, which that scan never reached.
+    h.ops([unlink("d/b"), unlink("d/c"), put("d/z", "")]);
+    follow(&h, &mut follower);
+    follower.read_done(*id, old).expect("page");
+    let answers = run(&h, &mut follower);
+    let [
+        (
+            2,
+            Answer::Query {
+                version,
+                result:
+                    QueryResult::List {
+                        entries,
+                        more: true,
+                        ..
+                    },
+            },
+        ),
+    ] = answers.as_slice()
+    else {
+        panic!("{answers:?}")
+    };
+    assert_eq!(*version, h.writer.version());
+    assert!(entries.iter().map(|entry| &*entry.name).eq([b"a", b"d"]));
+}
+
+#[test]
 fn a_standby_takes_over_with_its_cache() {
     let mut h = Harness::with(inodedb_storage::Memory::new(), config());
     h.ops([mkdir_p("a/b"), put("a/b/f", "1")]);

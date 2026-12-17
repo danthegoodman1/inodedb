@@ -383,7 +383,7 @@ impl View for Current<'_> {
             .or_else(|_| self.cache.has_entry_outside(dir, removed))
     }
 
-    fn backptrs(&self, ino: Ino) -> Lookup<BTreeSet<(Ino, Name)>> {
+    fn backptrs(&self, ino: Ino) -> Lookup<&BTreeSet<(Ino, Name)>> {
         self.fetched
             .backptrs(ino)
             .or_else(|_| self.cache.backptrs(ino))
@@ -549,7 +549,7 @@ impl View for SnapshotView<'_> {
         Ok(page.iter().any(|(name, _)| !removed.contains(name)))
     }
 
-    fn backptrs(&self, ino: Ino) -> Lookup<BTreeSet<(Ino, Name)>> {
+    fn backptrs(&self, ino: Ino) -> Lookup<&BTreeSet<(Ino, Name)>> {
         self.lose(Read::Backptrs(ino))
     }
 

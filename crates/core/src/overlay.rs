@@ -234,10 +234,10 @@ impl View for Overlaid<'_> {
             .has_entry_outside(dir, also.as_ref().unwrap_or(removed))
     }
 
-    fn backptrs(&self, ino: Ino) -> Lookup<Links> {
+    fn backptrs(&self, ino: Ino) -> Lookup<&Links> {
         match self.overlay.links.get(&ino) {
-            Some((_, links)) => Ok(links.clone()),
-            None if self.overlay.created.contains_key(&ino) => Ok(Links::new()),
+            Some((_, links)) => Ok(links),
+            None if self.overlay.created.contains_key(&ino) => Ok(&crate::delta::NO_LINKS),
             None => self.base.backptrs(ino),
         }
     }

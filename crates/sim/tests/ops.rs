@@ -146,6 +146,63 @@ fn hardlinks_share_a_file_and_count_links() {
 }
 
 #[test]
+fn a_batch_keeps_the_first_and_last_names_of_each_file() {
+    use inodedb_core::log::LogEntry;
+
+    let mut h = Harness::new();
+    h.ops([
+        mkdir("old"),
+        mkdir("new"),
+        put("old/a", "a"),
+        link("old/a", "old/other"),
+        put("new/b", "b"),
+        put("new/z", "z"),
+    ]);
+    let mut ino = |path| match h.stat(path) {
+        QueryResult::Stat { ino, .. } => ino,
+        other => panic!("{path}: {other:?}"),
+    };
+    let dirs = [ino("old"), ino("new")];
+    let files = [ino("old/a"), ino("new/b")];
+    h.writer.evict_all();
+    let result = h.ops([
+        link("old/a", "new/x"),
+        link("new/x", "new/y"),
+        link("new/x", "new/b"),
+        rename("old/a", "new/b", RenameFlag::Exchange),
+        link("old/a", "old/b"),
+        rename("new/x", "new/z", RenameFlag::Replace),
+        unlink("old/other"),
+        unlink("new/y"),
+    ]);
+    assert_eq!(
+        applied(&result),
+        [true, true, false, true, true, true, true, true]
+    );
+    // The changefeed reaches both directories even after the last name
+    // in the original directory has gone.
+    let log = h.storage.log_now(result.version, 1);
+    let entry = LogEntry::decode(&log[0].1).expect("log entry");
+    for ino in files {
+        let file = entry.inodes.iter().find(|e| e.ino == ino).expect("file");
+        assert_eq!(file.holders, dirs);
+    }
+    h.writer.evict_all();
+    for (path, expected, count) in [
+        ("new/b", files[0], 2),
+        ("new/z", files[0], 2),
+        ("old/a", files[1], 2),
+        ("old/b", files[1], 2),
+    ] {
+        let QueryResult::Stat { ino, inode } = h.stat(path) else {
+            panic!("missing {path}");
+        };
+        assert_eq!((ino, inode.nlink), (expected, count));
+    }
+    assert!(h.fsck().is_empty(), "{:?}", h.fsck());
+}
+
+#[test]
 fn rmdir_needs_an_empty_directory() {
     let mut h = Harness::new();
     h.ops([mkdir("d"), put("d/f", "v"), put("f", "v")]);
@@ -300,6 +357,146 @@ fn skips_cascade_through_state_and_applied() {
         ]
     );
     assert_eq!(applied(&result)[2..4], [true, true]);
+}
+
+#[test]
+fn cold_puts_linked_by_applied_read_together() {
+    let mut h = Harness::new();
+    h.ops([mkdir("d")]);
+    for (mode, value, limit) in [(PutMode::Create, "first", 4), (PutMode::Replace, "last", 6)] {
+        h.writer.evict_all();
+        let before = h.reads;
+        let result = h.ops((0..512).map(|i| {
+            let op = put_mode(&format!("d/f{i}"), value, mode);
+            if i == 0 {
+                op
+            } else {
+                op.when(Pred::Applied(i - 1))
+            }
+        }));
+        let rounds = h.reads - before;
+        assert!(rounds <= limit, "{mode:?} took {rounds} reads");
+        assert!(result.committed && result.outcomes.iter().all(Outcome::applied));
+        assert_eq!(result.outcomes.len(), 512);
+        let (_, read) = h.query(Query::Read {
+            target: Target::Path(p("d/f511")),
+            version: None,
+        });
+        assert!(matches!(read, QueryResult::Read { value: found, .. } if found == value));
+    }
+    assert!(h.fsck().is_empty(), "{:?}", h.fsck());
+}
+
+#[test]
+fn cold_predicates_read_together_in_bounded_rounds() {
+    use inodedb_core::exec::{self, Input};
+
+    let mut h = Harness::new();
+    h.ops((0..1025).map(|i| put(&format!("f{i}"), "data")));
+    let checks = || {
+        (0..1025)
+            .map(|i| Pred::IsFile(p(&format!("f{i}"))))
+            .collect()
+    };
+    for batch in [
+        Batch {
+            when: checks(),
+            ops: vec![mkdir("published"), mkdir("more")],
+            ..Batch::default()
+        },
+        Batch {
+            ops: vec![OpSpec {
+                cond: checks(),
+                ..put("manifest", "ready")
+            }],
+            ..Batch::default()
+        },
+    ] {
+        h.writer.evict_all();
+        let input = Input {
+            batch: &batch,
+            root: h.root,
+            now: h.now,
+            version: h.writer.version() + 1,
+            next_ino: h.writer.head().next_ino,
+            ahead: false,
+        };
+        let reads = exec::execute(input, h.writer.cache()).expect_err("cold names");
+        assert_eq!(reads.len(), 1024);
+        let before = h.reads;
+        let result = h.commit(batch);
+        let rounds = h.reads - before;
+        assert!(rounds <= 8, "{rounds} rounds");
+        assert!(result.committed && result.outcomes.iter().all(Outcome::applied));
+    }
+    assert!(h.fsck().is_empty(), "{:?}", h.fsck());
+}
+
+#[test]
+fn a_batch_rechecks_changed_paths_and_inodes_before_the_next_op() {
+    for cold in [false, true] {
+        let mut h = Harness::new();
+        let setup = h.ops([
+            mkdir("d"),
+            mkdir("empty"),
+            put("d/a", "1"),
+            link("d/a", "alias"),
+        ]);
+        for (guard, edit) in [
+            (version_is("d/a", setup.version), put("alias", "2")),
+            (Pred::Empty(p("empty")), put("empty/x", "x")),
+            (Pred::Absent(p("new/child")), mkdir_p("new/child")),
+            (
+                Pred::IsFile(p("d/a")),
+                rename("d", "moved", RenameFlag::Replace),
+            ),
+        ] {
+            if cold {
+                h.writer.evict_all();
+            }
+            let result = h.commit(Batch {
+                when: vec![Pred::IsDir(p("")), guard],
+                ops: vec![put("unrelated", "ok"), edit, mkdir("late"), mkdir("later")],
+                ..Batch::default()
+            });
+            assert_eq!(applied(&result), [true, true, false, false]);
+            assert_eq!(
+                &result.outcomes[2..],
+                &[Outcome::Skipped(Skip::Pred(PredSource::When(1))); 2]
+            );
+        }
+        assert!(h.fsck().is_empty(), "{:?}", h.fsck());
+    }
+}
+
+#[test]
+fn replacing_a_linked_file_reaches_each_parent_once() {
+    use inodedb_core::log::LogEntry;
+    let mut h = Harness::new();
+    h.ops([
+        mkdir("a"),
+        mkdir("b"),
+        put("a/base", "1"),
+        link("a/base", "a/other"),
+        link("a/base", "b/also"),
+        link("a/base", "b/last"),
+    ]);
+    let mut ino = |path| match h.stat(path) {
+        QueryResult::Stat { ino, .. } => ino,
+        other => panic!("{other:?}"),
+    };
+    let dirs = [ino("a"), ino("b")];
+    let file = ino("a/base");
+    h.writer.evict_all();
+    let result = h.ops([put("a/other", "2")]);
+    let log = h.storage.log_now(result.version, 1);
+    let entry = LogEntry::decode(&log[0].1).expect("log entry");
+    let effect = entry.inodes.iter().find(|e| e.ino == file).expect("file");
+    assert_eq!(effect.holders, dirs);
+    for dir in dirs {
+        assert!(entry.chains.contains_key(&dir));
+    }
+    assert!(h.fsck().is_empty(), "{:?}", h.fsck());
 }
 
 #[test]

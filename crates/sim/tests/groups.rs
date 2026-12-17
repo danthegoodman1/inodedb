@@ -562,6 +562,50 @@ fn h_ino(h: &mut Harness, path: &str) -> Option<u64> {
     }
 }
 
+/// A retry is waiting for its record when a group already ready to go
+/// selects expired records. The read has yet to leave the writer.
+#[test]
+fn expiry_spares_a_request_read_waiting_for_dispatch() {
+    let config = Config {
+        request_ttl: 100,
+        ..Config::default()
+    };
+    let mut d = Driver::new(Memory::new(), config, 1);
+    let batch = Batch {
+        ops: vec![put("file", "value")],
+        request_id: 94,
+        ..Batch::default()
+    };
+    let first = d.submit_batch(batch.clone());
+    d.settle(true, CommitOutcome::Committed);
+    let original = d.committed(first);
+    d.writer.set_now(1_101);
+    let ready = d.queue(vec![mkdir("ready")]);
+    let retry = d.submit_batch(batch.clone());
+    let writes = d.settle(true, CommitOutcome::Committed);
+    assert!(d.committed(ready).committed);
+    assert_eq!(d.committed(retry), original);
+    assert!(
+        !writes
+            .writes
+            .iter()
+            .any(|write| matches!(write, KvWrite::Clear(key) if *key == keys::request(94, 0)))
+    );
+    assert!(records(&d.storage).contains_key(&94));
+    // Once the read finishes a later group can expire the old record.
+    d.submit([mkdir("later")]);
+    d.settle(true, CommitOutcome::Committed);
+    assert!(!records(&d.storage).contains_key(&94));
+    let fresh = d.submit_batch(batch.clone());
+    d.settle(true, CommitOutcome::Committed);
+    let fresh = d.committed(fresh);
+    assert!(fresh.version > original.version);
+    let again = d.submit_batch(batch);
+    assert_eq!(d.committed(again), fresh);
+    assert!(d.commits.is_empty());
+    assert!(d.fsck().is_empty(), "{:?}", d.fsck());
+}
+
 /// Deletions of expired records come before the group's writes. A group
 /// that fails puts its deletions back, and a retry run in the meantime may
 /// join the group that deletes its old record; its new record stays.
@@ -702,6 +746,68 @@ fn queued_batches_that_miss_the_cache_read_together() {
         queued <= alone + 1,
         "one batch takes {alone} rounds, and 32 take {queued}"
     );
+}
+
+/// A restarted writer knows the parent but none of these new names.
+/// Everything submitted before the first drain shares a read and a commit.
+#[test]
+fn cold_names_in_one_burst_share_the_first_read_and_commit() {
+    let storage = Memory::new();
+    let mut first = Driver::new(storage.clone(), Config::default(), 1);
+    first.submit([mkdir("d")]);
+    first.settle(true, CommitOutcome::Committed);
+    let mut d = Driver::new(storage, Config::default(), 2);
+    d.ino("");
+    d.ino("d");
+    let tokens: Vec<_> = (0..16)
+        .map(|i| d.queue(vec![put(&format!("d/f{i}"), "v")]))
+        .collect();
+    let before = d.reads;
+    d.pump();
+    assert_eq!(d.reads - before, 1);
+    assert_eq!(d.commits.len(), 1);
+    assert!(tokens.iter().all(|token| !d.answers.contains_key(token)));
+    d.settle(true, CommitOutcome::Committed);
+    for token in tokens {
+        assert!(d.committed(token).committed);
+    }
+    assert!(d.commits.is_empty());
+    assert!(d.fsck().is_empty(), "{:?}", d.fsck());
+}
+
+/// A single queued op can ask for a full round of reads, alongside the
+/// reads the batch at the front already needs.
+#[test]
+fn queued_predicates_share_one_read_limit() {
+    use inodedb_core::ops::Pred;
+
+    let mut d = Driver::new(Memory::new(), Config::default(), 1);
+    d.submit([mkdir("d")]);
+    d.settle(true, CommitOutcome::Committed);
+    d.writer.evict_all();
+    let front = d.queue(vec![put("d/f", "v")]);
+    let behind = d.queue(vec![OpSpec {
+        cond: (0..1024)
+            .map(|i| Pred::Absent(p(&format!("f{i}"))))
+            .collect(),
+        ..mkdir("checked")
+    }]);
+    // The first round finds d and 1,023 cold names. The second gets
+    // d/f and the queued op's last name.
+    for count in [1024, 2] {
+        let actions = d.writer.drain();
+        let [Action::Read { id, reads }] = actions.as_slice() else {
+            panic!("expected one round of reads");
+        };
+        assert_eq!(reads.len(), count + 1, "the head accompanies each round");
+        d.writer.read_done(*id, d.storage.read_now(reads));
+    }
+    d.pump();
+    while !d.commits.is_empty() {
+        d.settle(true, CommitOutcome::Committed);
+    }
+    assert!(d.committed(front).committed && d.committed(behind).committed);
+    assert!(d.fsck().is_empty(), "{:?}", d.fsck());
 }
 
 /// Running ahead of a batch that waits on reads costs each round a bounded

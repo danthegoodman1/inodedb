@@ -4,7 +4,7 @@
 use inodedb_core::Bytes;
 use inodedb_core::auth::{Caller, Denied, Grant, KeyError, KeyId, KeyOp, KeyRecord};
 use inodedb_core::exec::{self, Input};
-use inodedb_core::ops::{Batch, CommitResult, Outcome, Recorded, RenameFlag, Skip};
+use inodedb_core::ops::{Batch, CommitResult, Outcome, Pred, Recorded, RenameFlag, Skip};
 use inodedb_core::query::{Query, QueryResult, Target};
 use inodedb_core::types::{Entry, Error, Ino, Inode, Name, ROOT, Version};
 use inodedb_core::view::{Lookup, View};
@@ -310,7 +310,7 @@ impl View for Counting<'_> {
     fn has_entry_outside(&self, dir: Ino, removed: &BTreeSet<Name>) -> Lookup<bool> {
         self.base.has_entry_outside(dir, removed)
     }
-    fn backptrs(&self, ino: Ino) -> Lookup<BTreeSet<(Ino, Name)>> {
+    fn backptrs(&self, ino: Ino) -> Lookup<&BTreeSet<(Ino, Name)>> {
         self.base.backptrs(ino)
     }
     fn value(&self, ino: Ino, version: Version) -> Lookup<Option<Bytes>> {
@@ -350,6 +350,47 @@ impl View for Counting<'_> {
     fn covers(&self, dir: Ino) -> Option<bool> {
         self.base.covers(dir)
     }
+}
+
+#[test]
+fn stable_batch_checks_read_each_input_version_once() {
+    let mut h = Harness::new();
+    let inputs = h.ops((0..64).map(|i| put(&format!("f{i}"), "data")));
+    let view = Counting {
+        base: h.writer.cache(),
+        keyless: false,
+        inodes: Cell::new(0),
+    };
+    let batch = Batch {
+        when: (0..64)
+            .flat_map(|i| {
+                let path = format!("f{i}");
+                [Pred::IsFile(p(&path)), version_is(&path, inputs.version)]
+            })
+            .collect(),
+        // These skip because the name exists. Nothing changes the inputs.
+        ops: vec![mkdir("f0"); 128],
+        ..Batch::default()
+    };
+    let executed = exec::execute(
+        Input {
+            batch: &batch,
+            root: ROOT,
+            now: h.now,
+            version: h.writer.version() + 1,
+            next_ino: h.writer.head().next_ino,
+            ahead: false,
+        },
+        &view,
+    )
+    .expect("warm");
+    assert!(!executed.committed);
+    assert_eq!(executed.outcomes.len(), 128);
+    assert_eq!(
+        view.inodes.get(),
+        64,
+        "kinds come from entries and versions are stable"
+    );
 }
 
 #[test]
