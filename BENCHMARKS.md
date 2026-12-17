@@ -2,18 +2,82 @@
 
 Measurements that guide InodeDB's design. Each names its command, so it can be run again after a change.
 
-Four machines:
+The [README](README.md#performance) reports the [v0.3.0 run](#reproducing-the-v030-run). Compare releases on the same machine. Host and device differences can be larger than the effect of a code change.
 
+- **The v0.3.0 benchmarks** ran on an EC2 `i7i.8xlarge` with an Intel Xeon Platinum 8559C (16 cores, 32 threads, one NUMA node), 247 GiB of usable RAM and Ubuntu 24.04.5 with Linux 7.0.0-1021-aws. Every store used the same local NVMe drive under XFS. FoundationDB 7.3.79 used single replication and the `ssd-2` engine with eleven processes, one per role.
 - **Metal,** for "Devices", "Operations", "Before and after", "Group commit", "Expiring records", "Sustained puts", "Failover" and "Path resolution": a Latitude.sh `f4.metal.medium` (AMD EPYC 4564P, 16 cores and 32 threads in two L3 groups, one NUMA node, 187 GiB) on Ubuntu 24.04 with Linux 6.8, its CPU governor at `performance`. Every store sits on one Micron 7450 NVMe drive (MTFDKCC1T9TFR), which reports no volatile write cache, under XFS. FoundationDB 7.3.79 runs one process per role on the `ssd-2` engine, with single replication and its data on the same drive: coordinator, cluster controller, master, commit proxy, GRV proxy, resolver, log, storage, ratekeeper, data distributor and consistency scan. `scripts/bench/setup` prepares the machine, and `scripts/bench/run` runs the benchmarks, checks that each role holds a process of its own, and records them in `fdb-roles.txt`. Every metal table comes from one sitting of about three hours. Each backend runs in its own process: in one process, whichever backend ran second lost up to 3%. Controls after the sitting stayed within 3% of its start on stats and within 5% on puts.
-- **EC2,** for "Network storage" and "Idle states": an i7ie.6xlarge (Intel Xeon Platinum 8559C, 24 vCPUs, 192 GiB) on Ubuntu 24.04 with Linux 7.0, with a gp3 volume provisioned at gp3's maximum of 80,000 IOPS and 2,000 MiB/s. Those runs predate the lionturtle backend. Its speed varies between sittings: on the same code and kernel, two instances launched later that day ran about 15% slower across the board, and path resolution, which touches neither disk nor network, 34% slower. So compare numbers only within one sitting on one machine.
+- **The earlier EC2 run** measured "Network storage" and "Idle states" on an i7ie.6xlarge (Intel Xeon Platinum 8559C, 24 vCPUs, 192 GiB) on Ubuntu 24.04 with Linux 7.0. Its gp3 volume used 80,000 IOPS and 2,000 MiB/s. Those runs predate lionturtle. Two instances launched later that day on the same code and kernel ran about 15% slower across the board. Path resolution, which touches neither disk nor network, ran 34% slower.
 - **A Mac** for "Footprint" and "Freeing a subtree", which measure memory and CPU, and beside metal in "Path resolution": an Apple M3 Max (16 cores, 128 GB) on macOS 26.6.
 - **A Linux desktop** with an Intel Core Ultra 9 285 (24 cores, 125 GiB) on Ubuntu 26.04 with Linux 7.0 for "Bursts on FoundationDB", "Nearby keys on FoundationDB", "Hardlink batches on FoundationDB", "Log batches on FoundationDB", "Conditional writes on FoundationDB", "Files at different versions on FoundationDB", "Short listings on FoundationDB", "Shared conditions on FoundationDB", "Replacing linked files on FoundationDB", "Old values on FoundationDB", "Interleaved directories on FoundationDB", "Cold bursts on FoundationDB", "Revocation", "Detaching beside many keys", "Freeing and claiming across tenants", "What FoundationDB charges small keys" and the key rows of "Footprint". The Footprint rows it shares with the Mac match byte for byte.
 
 Every run uses a release build.
 
+## Reproducing the v0.3.0 run
+
+The [release comparison](#foundationdb-across-releases) runs v0.2.1 (`79ad264`) and v0.3.0 (`bbedae9`) on one instance. For the older build, we copied the two new benchmarks, `bursts.rs` and `guards.rs`, from v0.3.0. The two releases have identical `ops.rs`.
+
+On a fresh Ubuntu host with an empty local NVMe drive, `scripts/bench/setup` formats the drive and installs the tools. The run used the local NVMe setup from `scripts/bench/run`, including `deep_idle_off 1`, `fdb_on` and `fio_sync`. C1E and C6 stayed disabled throughout. FoundationDB ran on one cluster with a fresh prefix per store. The role check passed before the first operation and after the last benchmark.
+
+Build both releases from the repository root at `bbedae9`. The commands below use a temporary directory for the older sources.
+
+```bash
+export old
+old=$(mktemp -d)
+git archive 79ad264 | tar -x -C "$old"
+cp tests/examples/{bursts,guards}.rs "$old/tests/examples/"
+cargo build --locked --release -p inodedb-tests --features rocksdb,fdb \
+  --example ops --example commits --example expiry --example failover --example bursts --example guards
+(cd "$old" && cargo build --locked --release -p inodedb-tests --features rocksdb,fdb \
+  --example ops --example bursts --example guards)
+```
+
+The following commands replace the three calls to `each_backend` after `fio_sync` in the NVMe run. Run them before restoring default idle states. Each invocation starts a separate process. The second pass reverses the order, including which FoundationDB build runs first. The last loop checks cold reads separately.
+
+```bash
+export TMPDIR=/mnt/nvme/tmp
+new=target/release/examples
+old="$old/target/release/examples"
+for pass in 1 2 3; do
+  if [ "$pass" = 2 ]; then
+    "$new/ops" 5 fdb
+    "$old/ops" 5 fdb
+    for b in lionturtle rocksdb sqlite memory; do "$new/ops" 5 "$b"; done
+  else
+    for b in memory sqlite rocksdb lionturtle; do "$new/ops" 5 "$b"; done
+    "$old/ops" 5 fdb
+    "$new/ops" 5 fdb
+  fi
+done
+for b in sqlite rocksdb lionturtle fdb; do "$new/commits" 3 "$b"; done
+for pass in 1 2 3; do
+  order=("$old" "$new")
+  if [ "$pass" = 2 ]; then order=("$new" "$old"); fi
+  for build in "${order[@]}"; do
+    "$build/bursts" 5 16
+    "$build/guards" 2048 12
+  done
+done
+for b in memory sqlite rocksdb lionturtle fdb; do "$new/expiry" 60 60 "$b"; done
+"$new/failover" 5
+for pair in {1..12}; do
+  order=("$old" "$new")
+  if ((pair % 2 == 0)); then order=("$new" "$old"); fi
+  for build in "${order[@]}"; do "$build/ops" 5 fdb cold; done
+done
+```
+
 ## Devices
 
-One 4 KiB write followed by a sync, one at a time, with `fio` for 15 seconds: the least each durable commit pays. What the sync must make durable sets its cost.
+Each `fio` test runs for 15 seconds. It writes 4 KiB, waits for a sync and repeats. The first table gives sync latency on the i7i.8xlarge used for v0.3.0.
+
+| 4 KiB write and sync | p50 | p99 |
+| --- | ---: | ---: |
+| Written blocks, `fdatasync` | 15 µs | 23 µs |
+| Written blocks, `fsync` | 15 µs | 43 µs |
+| Appending to a file, `fdatasync` | 45 µs | 121 µs |
+| New blocks of an allocated file, `fdatasync` | 118 µs | 159 µs |
+
+Earlier measurements on Latitude.sh and the EC2 i7ie.6xlarge follow.
 
 | 4 KiB write and sync | Metal p50 | Metal p99 | EC2 NVMe p50 | EC2 NVMe p99 | gp3 p50 | gp3 p99 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -34,7 +98,70 @@ cargo run --release -p inodedb-tests --example ops --features rocksdb,fdb -- 5 l
 
 Each operation through the gRPC API, with each cell the median of three passes. The server runs on 8 threads and the clients on 8 more, each client on its own connection, waiting for each answer before sending the next. The tree holds 10,000 files of 100 bytes, and a directory of 100 for listings. A server restarted over the store starts cold: 16 clients stat each file once, then read each value once. A second restart measures the same stats as a preloading server starts. A put creates a new file. "Nine stats for each put" has each client do both, on one connection.
 
-Operations a second:
+### v0.3.0 on EC2
+
+Operations per second
+
+| Operation | Clients | memory | SQLite | RocksDB | lionturtle | FoundationDB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| stat, cold cache | 16 | 122,764 | 84,526 | 99,650 | 102,125 | 19,554 |
+| read a 100-byte value, cold cache | 16 | 162,728 | 121,128 | 138,697 | 141,260 | 51,544 |
+| stat, as a preloading server starts | 16 | 283,852 | 239,778 | 256,877 | 245,027 | 218,398 |
+| stat | 64 | 474,716 | 469,525 | 470,262 | 472,606 | 479,336 |
+| read a 100-byte value | 64 | 474,913 | 472,389 | 471,559 | 470,980 | 478,257 |
+| list 100 entries | 64 | 184,972 | 186,270 | 184,856 | 186,922 | 188,583 |
+| put a new 100-byte file | 64 | 74,043 | 37,913 | 65,449 | 77,223 | 22,885 |
+| rename a file | 64 | 80,018 | 41,476 | 68,855 | 80,258 | 23,529 |
+| nine stats for each put | 64 | 329,621 | 265,445 | 307,130 | 307,551 | 172,528 |
+
+Latency in milliseconds
+
+| Operation | Latency | memory | SQLite | RocksDB | lionturtle | FoundationDB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| stat | one client, p50 | 0.024 | 0.024 | 0.025 | 0.024 | 0.024 |
+| read a 100-byte value | one client, p50 | 0.024 | 0.024 | 0.024 | 0.024 | 0.024 |
+| list 100 entries | one client, p50 | 0.067 | 0.065 | 0.066 | 0.065 | 0.065 |
+| put a new 100-byte file | one client, p50 | 0.048 | 0.132 | 0.085 | 0.077 | 1.004 |
+| rename a file | one client, p50 | 0.046 | 0.123 | 0.082 | 0.076 | 1.003 |
+| stat | 64 clients, p99 | 0.224 | 0.228 | 0.228 | 0.226 | 0.224 |
+| read a 100-byte value | 64 clients, p99 | 0.222 | 0.225 | 0.226 | 0.225 | 0.222 |
+| list 100 entries | 64 clients, p99 | 0.674 | 0.671 | 0.677 | 0.669 | 0.661 |
+| put a new 100-byte file | 64 clients, p99 | 1.224 | 2.442 | 1.286 | 1.088 | 3.101 |
+| rename a file | 64 clients, p99 | 1.076 | 2.065 | 1.131 | 1.090 | 2.944 |
+| nine stats for each put | 64 clients, p99 | 0.459 | 2.042 | 0.645 | 0.564 | 3.163 |
+
+The five backends served 471,000 to 478,000 warm value reads per second at 64 clients. The writer answers them from memory. The durable backends diverged on writes. Of those four, lionturtle had the highest throughput for puts and renames and the lowest p99 for both in this run.
+
+### FoundationDB across releases
+
+Each cell shows v0.2.1 → v0.3.0 on the same EC2 instance. The first ten rows come from `ops`. Each client has one request in flight at a time. The remaining rows count files per second, with latency per request. In the burst test one client has 16 puts ready together. In the last two rows one client writes 2,048 new files in one batch. The checks guard a separate set of input files that stay unchanged. With 12 batches per pass, p99 is the slowest batch in a pass. The table reports the median of three passes.
+
+| Workload | Ops/s | p50 ms | p99 ms |
+| --- | ---: | ---: | ---: |
+| Stat, cold cache, 16 clients | 27,130 → 19,554 | 0.585 → 0.619 | 0.663 → 2.868 |
+| Read a 100-byte value, cold cache, 16 clients | 55,656 → 51,544 | 0.294 → 0.316 | 0.380 → 0.414 |
+| Stat, as a preloading server starts, 16 clients | 218,385 → 218,398 | 0.041 → 0.042 | 0.638 → 0.713 |
+| Stat, 64 clients | 480,042 → 479,336 | 0.133 → 0.133 | 0.223 → 0.224 |
+| Read a 100-byte value, 64 clients | 483,717 → 478,257 | 0.132 → 0.133 | 0.219 → 0.222 |
+| List 100 entries, 64 clients | 186,759 → 188,583 | 0.338 → 0.336 | 0.668 → 0.661 |
+| Put a new 100-byte file, 1 client | 993 → 994 | 1.004 → 1.004 | 1.083 → 1.083 |
+| Put a new 100-byte file, 64 clients | 19,930 → 22,885 | 3.179 → 2.774 | 3.554 → 3.101 |
+| Rename a file, 64 clients | 20,333 → 23,529 | 3.100 → 2.696 | 3.579 → 2.944 |
+| Nine stats for each put, 64 clients | 156,183 → 172,528 | 0.081 → 0.079 | 3.637 → 3.163 |
+| 16 independent commits on one connection | 7,918 → 13,380 | 1.975 → 1.006 | 2.301 → 1.738 |
+| One commit with 16 puts | 15,846 → 15,848 | 1.003 → 1.003 | 1.125 → 1.110 |
+| 2,048 puts without checks | 53,593 → 63,823 | 37.942 → 32.017 | 41.436 → 35.139 |
+| 2,048 puts with 2,048 version checks | 2,772 → 62,321 | 737.284 → 32.576 | 754.521 → 37.827 |
+
+- At 64 clients, v0.3.0 handled 14.8% more puts and 15.7% more renames per second. Every pass improved both throughput and p99 for both operations. For one client, put p50 and p99 were unchanged at the precision shown.
+- In bursts of 16 separate commits, the writer grouped 15.90 requests per storage transaction, up from 8.00. The median over all replies fell from 1.975 to 1.006 ms, but the first reply in each burst took longer. Its p50 went from 0.790 to 0.927 ms and its p99 from 1.126 to 1.620 ms.
+- Shared checks help most when the inputs stay unchanged. With 2,048 version checks the batch ran 22.5× as fast. Without checks the same number of puts ran 1.19× as fast.
+
+Cold stats varied with run order. In the three full passes, v0.2.1 served 17,005 to 27,511 cold stats per second and v0.3.0 served 18,721 to 19,916. We repeated just the cold phases in 12 more pairs, alternating which build ran first. Each build won six pairs. The second build to run was faster in ten pairs. Median throughput went from 25,267 to 24,328 stats per second, a 3.7% drop compared with 28% in the full passes. The size of the drop is uncertain.
+
+### Operations on Latitude.sh
+
+These are the earlier measurements from `eb1a018`, in operations per second.
 
 | Operation | Clients | memory | SQLite | RocksDB | lionturtle | FoundationDB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -84,7 +211,7 @@ for backend in memory sqlite rocksdb fdb; do
 done
 ```
 
-The same benchmark on commit 05703a0 and on this tree, in the same sitting, using the FoundationDB cluster `scripts/bench/run` leaves running. 05703a0 ran one pass, so small differences mean little: FoundationDB's cold stats on it read 37,362 a second here and 30,679 on another machine of this type.
+The same benchmark on commits `05703a0` and `eb1a018`, in the same Latitude.sh session, using the FoundationDB cluster `scripts/bench/run` leaves running. 05703a0 ran one pass, so small differences mean little: FoundationDB's cold stats on it read 37,362 a second here and 30,679 on another machine of this type.
 
 | Measure | memory | SQLite | RocksDB | FoundationDB |
 | --- | ---: | ---: | ---: | ---: |
@@ -113,7 +240,28 @@ scripts/bench/run
 cargo run --release -p inodedb-tests --example commits --features rocksdb,fdb -- 3
 ```
 
-Each client commits one 100-byte file per batch into its own directory, waiting for each answer before sending the next. "One per group" caps every group at one batch; "grouped" uses the default cap of 9 MB. Batches a second, with p50 and p99 in ms:
+Each client commits one 100-byte file per batch into its own directory, waiting for each answer before sending the next. "One per group" caps every group at one batch. "Grouped" uses the default cap of 9 MB. Each combination runs for three seconds.
+
+### Group commit on EC2 with v0.3.0
+
+| Backend | Clients | One per group, batches/s | p50 ms | p99 ms | Grouped, batches/s | p50 ms | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| SQLite | 1 | 8,995 | 0.11 | 0.18 | 8,854 | 0.11 | 0.20 |
+| SQLite | 16 | 12,863 | 1.21 | 1.86 | 33,685 | 0.46 | 0.78 |
+| SQLite | 128 | 12,051 | 10.53 | 12.64 | 27,698 | 4.80 | 6.22 |
+| RocksDB | 1 | 12,798 | 0.08 | 0.10 | 12,735 | 0.08 | 0.10 |
+| RocksDB | 16 | 20,516 | 0.77 | 0.87 | 42,124 | 0.35 | 0.65 |
+| RocksDB | 128 | 18,419 | 6.90 | 8.39 | 32,560 | 4.00 | 5.15 |
+| lionturtle | 1 | 13,575 | 0.07 | 0.10 | 13,741 | 0.07 | 0.10 |
+| lionturtle | 16 | 23,496 | 0.67 | 0.82 | 43,858 | 0.34 | 0.61 |
+| lionturtle | 128 | 21,037 | 6.02 | 7.59 | 35,873 | 3.64 | 4.65 |
+| FoundationDB | 1 | 994 | 1.00 | 1.09 | 994 | 1.00 | 1.08 |
+| FoundationDB | 16 | 995 | 16.08 | 16.47 | 7,927 | 2.01 | 2.24 |
+| FoundationDB | 128 | 994 | 128.65 | 130.10 | 26,066 | 4.83 | 7.01 |
+
+At 128 clients grouping raised throughput by 26.2× on FoundationDB, 2.3× on SQLite, 1.8× on RocksDB and 1.7× on lionturtle. One client issues one batch at a time, so it has nothing to group.
+
+### Group commit on Latitude.sh
 
 | Backend | Commit | Clients | Batches/s | p50 ms | p99 ms |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -539,7 +687,21 @@ scripts/bench/run
 cargo run --release -p inodedb-tests --example expiry --features rocksdb,fdb -- 60 60 lionturtle
 ```
 
-Every batch leaves a request record, which lasts `request_ttl`: 10 minutes by default. Once records reach that age, each group deletes as many as it writes, so a server under steady load runs in this state for as long as the load lasts, and the benchmarks above run too briefly to reach it. Here records last 60 seconds. 64 clients each commit one file per batch for 60 seconds, then 60 more as records expire:
+Every batch leaves a request record. Once records reach `request_ttl`, each group deletes as many as it writes under steady load. The default lifetime is 10 minutes. Here 64 clients each commit one file per batch for 60 seconds with a 60-second lifetime, then continue for another 60 seconds as records expire.
+
+### Request expiry on EC2 with v0.3.0
+
+| Backend | Before, /s | p50 ms | p99 ms | While expiring, /s | p50 ms | p99 ms | Change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| memory | 32,685 | 1.95 | 2.44 | 29,288 | 2.17 | 2.66 | −10% |
+| SQLite | 23,502 | 2.73 | 3.81 | 19,920 | 2.98 | 20.75 | −15% |
+| RocksDB | 29,460 | 2.18 | 2.76 | 26,734 | 2.40 | 3.03 | −9% |
+| lionturtle | 32,131 | 2.00 | 2.51 | 29,957 | 2.13 | 2.68 | −7% |
+| FoundationDB | 17,820 | 3.55 | 4.11 | 15,519 | 4.08 | 4.89 | −13% |
+
+All 64 clients share one gRPC connection in this benchmark. The initial rate can differ from the five-second put test, which uses one connection per client. This run measures one minute per phase. SQLite had the largest change in p99, from 3.81 to 20.75 ms.
+
+### Request expiry on Latitude.sh
 
 | Backend | Before, /s | p50 ms | p99 ms | While expiring, /s | p50 ms | p99 ms | Change |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -560,7 +722,7 @@ Every batch leaves a request record, which lasts `request_ttl`: 10 minutes by de
 /usr/bin/time -v target/release/examples/ops 120 lionturtle put
 ```
 
-Two minutes of puts from one client, then two from 64, each backend in its own process, on commit eeca4a0 and on this tree. Peak memory is the whole process's: the server and the benchmark's clients. At 64 clients:
+Two minutes of puts from one client, then two from 64, each backend in its own process, on commits `eeca4a0` and `eb1a018` on Latitude.sh. Peak memory is the whole process's: the server and the benchmark's clients. At 64 clients:
 
 | Backend | Puts/s at eeca4a0 | Puts/s now | p99 ms at eeca4a0 | p99 ms now | Peak GiB at eeca4a0 | Peak GiB now |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -671,6 +833,17 @@ cargo run --release -p inodedb-tests --example failover --features fdb -- 5
 ```
 
 A writer and a standby share a store. Eight clients that know only the standby's address commit one file per batch, following `NotWriter` to the writer; the writer's server stops mid-load, five times for each lease, as a killed process does: its runtime ends at once, closing its connections without releasing its lease. Failover is the time from the kill to the first answer after it; the client gap is the longest any client waited between answers. A host or network failure leaves connections open, so clients there also wait out their attempt timeout before they look for the new writer.
+
+### Failover on EC2 with v0.3.0
+
+| Backend | Lease | Takeover wait ms | Fastest s | Median s | Longest client gap s |
+| --- | --- | ---: | ---: | ---: | ---: |
+| memory | default | 6,000 | 6.03 | 6.24 | 9.65 |
+| memory | 600 ms lease | 800 | 0.81 | 0.92 | 3.90 |
+| FoundationDB | default | 6,000 | 6.14 | 6.25 | 9.21 |
+| FoundationDB | 600 ms lease | 800 | 0.85 | 0.91 | 3.89 |
+
+### Failover on Latitude.sh
 
 | Backend | Lease | Takeover wait ms | Fastest s | Median s | Longest client gap s |
 | --- | --- | ---: | ---: | ---: | ---: |

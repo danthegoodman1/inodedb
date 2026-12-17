@@ -4,11 +4,11 @@
 
 InodeDB is a transactional metadata database whose keyspace is a tree of inodes, so renaming a directory rewrites one entry however much lies beneath it. It is built for systems that keep their data in object storage and commit by renaming directories, such as a ClickHouse object-storage disk, with InodeDB holding the file tree and S3 the blobs. Clients speak gRPC to a Rust server. One server writes at a time, keeping its records in SQLite, RocksDB, [lionturtle](https://github.com/danthegoodman1/lionturtle) or FoundationDB behind one storage trait.
 
-Every commit goes through the writer's in-memory cache, so the writer answers reads from memory, at the same rate on every backend: 390,000 a second from 64 clients on a 16-core EPYC 4564P, and in 23 µs for one client. Writes gather into one storage transaction at a time, so with every store on one NVMe drive, 64 clients create 93,000 files a second on lionturtle, 84,000 on RocksDB, 37,000 on SQLite and 23,000 on FoundationDB. [BENCHMARKS.md](BENCHMARKS.md) has every result and the commands to reproduce them, and [DESIGN.md](DESIGN.md) is the design.
+The writer serves warm reads from memory. On an EC2 `i7i.8xlarge`, 64 clients read 471,000 to 478,000 files a second depending on the backend. A single client waited 24 µs at the median. With all stores on the same local NVMe drive, 64 clients created 77,000 files a second on lionturtle, 65,000 on RocksDB, 38,000 on SQLite and 23,000 on FoundationDB. [BENCHMARKS.md](BENCHMARKS.md) has the measurements and commands to reproduce them. [DESIGN.md](DESIGN.md) describes how InodeDB works.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/ops-dark.png">
-  <img src="docs/images/ops-light.png" alt="Operations a second through gRPC at 64 clients on a 16-core EPYC 4564P, every store on one NVMe drive, for memory, SQLite, RocksDB, lionturtle and FoundationDB: stat by path 383,880, 392,433, 400,626, 390,760 and 400,025; read a 100-byte value 390,314, 387,962, 390,105, 388,694 and 389,710; list 100 entries 168,008, 173,103, 168,283, 165,466 and 169,647; put a new 100-byte file 95,960, 36,680, 84,118, 92,673 and 22,851; rename a file 103,663, 41,603, 90,673, 101,991 and 21,894; nine stats for each put 303,729, 249,206, 290,512, 288,500 and 175,669.">
+  <img src="docs/images/ops-light.png" alt="Operations per second through gRPC with 64 clients on an EC2 i7i.8xlarge and one local NVMe drive. Values for memory, SQLite, RocksDB, lionturtle and FoundationDB, in that order. Stat by path 474,716, 469,525, 470,262, 472,606 and 479,336. Read a 100-byte value 474,913, 472,389, 471,559, 470,980 and 478,257. List 100 entries 184,972, 186,270, 184,856, 186,922 and 188,583. Put a new 100-byte file 74,043, 37,913, 65,449, 77,223 and 22,885. Rename a file 80,018, 41,476, 68,855, 80,258 and 23,529. Nine stats for each put 329,621, 265,445, 307,130, 307,551 and 172,528.">
 </picture>
 
 **Status: experimental.** InodeDB passes its storage and API conformance suites on memory, SQLite, RocksDB, lionturtle and FoundationDB, a 100,000-seed simulation sweep, and a run of 279 planted bugs, and has run in tests and benchmarks only. The ClickHouse integration is unbuilt.
@@ -33,68 +33,75 @@ Every commit goes through the writer's in-memory cache, so the writer answers re
 
 **Reads with no hop.** A read the cache holds answers on the request's own task, under a shared lock on the writer, so reads scale with the server's threads. `crates/transport` drives HTTP/2 directly: a reply's headers and data leave in one write, and a request whose answer is ready needs no task of its own.
 
-**Commits that overwrite.** SQLite, RocksDB and lionturtle write their log files when a store opens, so a durable write costs one 4 KiB write and no file-system journal commit: 24 µs on an enterprise NVMe drive. On lionturtle, one client's put takes 93 µs.
+**Commits that overwrite.** SQLite, RocksDB and lionturtle write their log files when a store opens, so a durable commit can overwrite a block without committing the file system's journal. On the EC2 instance below, syncing a 4 KiB overwrite took 15 µs at the median. One client's put on lionturtle took 77 µs.
 
-**A warm start.** A starting writer or standby reads the tree into its cache while it serves, directories first and up to its budget, so 16 clients stat 224,000 to 255,000 files a second as a server starts.
+**A warm start.** A starting writer or standby reads the tree into its cache while it serves, directories first and up to its budget. During preload, 16 clients could stat 218,000 to 284,000 files a second.
 
 **Checked by deterministic simulation.** Each seed runs random batches from several clients through writer crashes, storage faults and stalls, network loss and reordering, drifting clocks, and standby takeovers, and checks every answer against a naive path model. A failing seed replays exactly, and each of the 302 planted bugs in the default suite must be caught by some test.
 
 ## Performance
 
-These runs used a Latitude.sh `f4.metal.medium` (16-core EPYC 4564P, 187 GiB), with every store on one Micron NVMe drive that reports no volatile write cache. FoundationDB ran one process per role on its `ssd-2` engine, with its data on the same drive. The server ran on 8 threads and the clients on 8 more, each client on its own connection. The tree held 10,000 files of 100 bytes. Each backend ran in its own process, and each cell is the median of three passes.
+We measured [v0.3.0](BENCHMARKS.md#reproducing-the-v030-run) on one EC2 `i7i.8xlarge` (16-core Xeon Platinum 8559C, 32 vCPUs, 247 GiB of usable RAM). Each backend ran in its own process. All stores used one local NVMe drive with XFS. FoundationDB 7.3.79 ran one process per role with single replication and the `ssd-2` engine.
 
-Operations a second at 64 clients, on a warm cache:
+The operations benchmark used 8 server threads and 8 client threads, with one gRPC connection per client. The tree held 10,000 files of 100 bytes and a separate directory of 100 files for listings. The throughput and latency tables report the median of three passes.
+
+Throughput in operations per second at 64 clients with a warm cache
 
 | Operation | memory | SQLite | RocksDB | lionturtle | FoundationDB |
 |---|--:|--:|--:|--:|--:|
-| Stat | 383,880 | 392,433 | 400,626 | 390,760 | 400,025 |
-| Read a 100-byte value | 390,314 | 387,962 | 390,105 | 388,694 | 389,710 |
-| List 100 entries | 168,008 | 173,103 | 168,283 | 165,466 | 169,647 |
-| Put a new 100-byte file | 95,960 | 36,680 | 84,118 | 92,673 | 22,851 |
-| Rename a file | 103,663 | 41,603 | 90,673 | 101,991 | 21,894 |
-| Nine stats for each put | 303,729 | 249,206 | 290,512 | 288,500 | 175,669 |
+| Stat | 474,716 | 469,525 | 470,262 | 472,606 | 479,336 |
+| Read a 100-byte value | 474,913 | 472,389 | 471,559 | 470,980 | 478,257 |
+| List 100 entries | 184,972 | 186,270 | 184,856 | 186,922 | 188,583 |
+| Put a new 100-byte file | 74,043 | 37,913 | 65,449 | 77,223 | 22,885 |
+| Rename a file | 80,018 | 41,476 | 68,855 | 80,258 | 23,529 |
+| Nine stats for each put | 329,621 | 265,445 | 307,130 | 307,551 | 172,528 |
 
-Latency, for reads and writes, at one client's p50 and 64 clients' p99:
+Latency for one client at p50 and 64 clients at p99
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/latency-dark.png">
-  <img src="docs/images/latency-light.png" alt="Latency in ms on a 16-core EPYC 4564P, every store on one NVMe drive, for memory, SQLite, RocksDB, lionturtle and FoundationDB, each panel on its own linear scale. Reads, one client, p50: stat 0.023, 0.023, 0.023, 0.023 and 0.022; read 0.023, 0.023, 0.023, 0.023 and 0.023; list 100 entries 0.058, 0.058, 0.058, 0.058 and 0.058. Reads, 64 clients, p99: stat 0.310, 0.282, 0.289, 0.282 and 0.290; read 0.293, 0.294, 0.290, 0.282 and 0.286; list 0.809, 0.758, 0.780, 0.815 and 0.787. Writes, one client, p50: put a new file 0.051, 0.164, 0.108, 0.093 and 1.005; rename 0.048, 0.150, 0.103, 0.094 and 1.004. Writes, 64 clients, p99: put 1.053, 3.460, 1.032, 1.143 and 3.221; rename 1.015, 2.053, 0.961, 1.048 and 3.478.">
+  <img src="docs/images/latency-light.png" alt="Latency on an EC2 i7i.8xlarge with one local NVMe drive. Values for memory, SQLite, RocksDB, lionturtle and FoundationDB, in that order. One client, p50 for reads in ms. Stat 0.024, 0.024, 0.025, 0.024 and 0.024. Read 0.024, 0.024, 0.024, 0.024 and 0.024. List 0.067, 0.065, 0.066, 0.065 and 0.065. 64 clients, p99 for reads in ms. Stat 0.224, 0.228, 0.228, 0.226 and 0.224. Read 0.222, 0.225, 0.226, 0.225 and 0.222. List 0.674, 0.671, 0.677, 0.669 and 0.661. One client, p50 for writes in ms. Put 0.048, 0.132, 0.085, 0.077 and 1.004. Rename 0.046, 0.123, 0.082, 0.076 and 1.003. 64 clients, p99 for writes in ms. Put 1.224, 2.442, 1.286, 1.088 and 3.101. Rename 1.076, 2.065, 1.131, 1.090 and 2.944.">
 </picture>
 
-p50 latency for one client, in ms:
+Median latency for one client in milliseconds
 
 | Operation | memory | SQLite | RocksDB | lionturtle | FoundationDB |
 |---|--:|--:|--:|--:|--:|
-| Stat | 0.023 | 0.023 | 0.023 | 0.023 | 0.022 |
-| List 100 entries | 0.058 | 0.058 | 0.058 | 0.058 | 0.058 |
-| Put a new 100-byte file | 0.051 | 0.164 | 0.108 | 0.093 | 1.005 |
-| Rename a file | 0.048 | 0.150 | 0.103 | 0.094 | 1.004 |
+| Stat | 0.024 | 0.024 | 0.025 | 0.024 | 0.024 |
+| Read a 100-byte value | 0.024 | 0.024 | 0.024 | 0.024 | 0.024 |
+| List 100 entries | 0.067 | 0.065 | 0.066 | 0.065 | 0.065 |
+| Put a new 100-byte file | 0.048 | 0.132 | 0.085 | 0.077 | 1.004 |
+| Rename a file | 0.046 | 0.123 | 0.082 | 0.076 | 1.003 |
 
-Reads cost the same on every backend because the writer answers them from memory, and nearly all of one client's 23 µs is the gRPC round trip. Writes cost a durable commit, and a put first reads storage once to learn its new name is absent. lionturtle is the fastest durable backend for writes: over six alternating passes, it won every pass against RocksDB on puts and renames, by 10% and 15% at 64 clients and by 11% and 13% at one client. Its puts come within 4% of the memory backend's, and its renames within 2%. Warm reads and the mixed workload ran level, and RocksDB kept the lower write p99 at 64 clients: 0.94 ms against 1.02 ms on renames. FoundationDB's 1.0 ms is the window in which its commit proxy gathers transactions; with that window at 0.1 ms, a put took 0.58 ms.
+The writer answers cached reads without contacting storage. A put checks that the name is free and waits for a durable commit. At 64 clients, lionturtle handled the most puts on this machine, with p99 of 1.088 ms. FoundationDB took about 1 ms for a single client, close to its commit proxy's default batching window.
 
-Every batch leaves a request record, and once records reach their lifetime, each group deletes as many as it writes. A server under steady load stays in that state. Each group names every key it deletes, which keeps the cost to 8% to 22% of the rate:
+In a [same-host comparison](BENCHMARKS.md#foundationdb-across-releases) on FoundationDB, 64 clients handled 19,930 puts a second on v0.2.1 and 22,885 on v0.3.0. Their p99 fell from 3.554 to 3.101 ms. One client's median stayed at 1.004 ms. The largest gain came from reusing version checks within a batch. With 2,048 new files under 2,048 shared checks, throughput rose from 2,772 to 62,321 files a second.
+
+Every batch leaves a request record. Once records reach their lifetime, the writer deletes expired records as it commits new ones. The [expiry benchmark](BENCHMARKS.md#expiring-records) uses 64 clients on one connection. It measures 60 seconds before expiry and another 60 seconds during expiry, with one file per batch.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/expiry-dark.png">
-  <img src="docs/images/expiry-light.png" alt="Commits at 64 clients on a 16-core EPYC 4564P, before request records expire and while they do. Batches a second: memory 44,989 and 41,549; SQLite 26,824 and 21,007; RocksDB 37,156 and 32,753; lionturtle 40,297 and 36,872; FoundationDB 19,663 and 16,423. p99 latency in ms: memory 2.22 and 2.62; SQLite 4.81 and 27.36; RocksDB 2.44 and 2.80; lionturtle 2.26 and 2.53; FoundationDB 3.97 and 4.62.">
+  <img src="docs/images/expiry-light.png" alt="Before and during request expiry on an EC2 i7i.8xlarge with 64 clients, one file per batch. Batches per second for memory 32,685 and 29,288, SQLite 23,502 and 19,920, RocksDB 29,460 and 26,734, lionturtle 32,131 and 29,957, FoundationDB 17,820 and 15,519. p99 latency in ms for memory 2.44 and 2.66, SQLite 3.81 and 20.75, RocksDB 2.76 and 3.03, lionturtle 2.51 and 2.68, FoundationDB 4.11 and 4.89.">
 </picture>
 
 | 64 clients, batches a second | memory | SQLite | RocksDB | lionturtle | FoundationDB |
 |---|--:|--:|--:|--:|--:|
-| Before records expire | 44,989 | 26,824 | 37,156 | 40,297 | 19,663 |
-| While records expire | 41,549 | 21,007 | 32,753 | 36,872 | 16,423 |
+| Before records expire | 32,685 | 23,502 | 29,460 | 32,131 | 17,820 |
+| While records expire | 29,288 | 19,920 | 26,734 | 29,957 | 15,519 |
 
-Grouping hides most of a sync's cost: at 128 clients it multiplies FoundationDB's commit throughput by 30, even on a drive this fast. On gp3 at its maximum provisioning, where a sync costs 28 times this drive's, it multiplied SQLite's, RocksDB's and FoundationDB's by 17 to 18 ([Network storage](BENCHMARKS.md#network-storage)). Failover takes the writer's lease plus a margin: 6.3 s by default on FoundationDB, and 0.9 s with a 600 ms lease. A clean stop hands the store to a standby at once.
+At 128 clients, [grouping](BENCHMARKS.md#group-commit) raised FoundationDB's throughput from 994 to 26,066 batches a second. Each group shares the cost of one durable commit. On [network storage](BENCHMARKS.md#network-storage), grouping gave SQLite, RocksDB and FoundationDB a 17× to 18× gain in an earlier EC2 run.
 
-When several writes are ready together, send them in one `Client::commit` if they can share a version. For separate versions, issue concurrent commits through clones of one `Client`. The writer can put those requests in the same storage transaction without waiting for more work. [Bursts on FoundationDB](BENCHMARKS.md#bursts-on-foundationdb) measures both cases.
+In the [FoundationDB failover test](BENCHMARKS.md#failover), we stopped the InodeDB writer five times per lease setting without releasing its lease. The first successful commit came after a median of 6.25 seconds with the default lease and 0.91 seconds with a 600 ms lease. A clean stop releases the store immediately.
+
+When several writes can share one version, send them in one `Client::commit`. For separate versions, issue concurrent commits through clones of one `Client`. In [bursts of 16 puts](BENCHMARKS.md#foundationdb-across-releases) on FoundationDB, one commit handled 15,848 files a second and separate commits handled 13,380.
 
 ### Trade-offs
 
-- **One writer.** Every write goes through one server, so write throughput is one machine's: 93,000 to 96,000 puts a second at 64 clients on lionturtle and the memory backend, and each group waits a full commit, so about 29,000 batches a second at most on FoundationDB.
-- **Cold starts.** A restarted server reads storage for what its cache lacks until its preload finishes. A tree larger than `cache.tree_bytes` stays partly cold: on FoundationDB, 16 clients stat 41,000 files a second on a cold cache, and 64 clients stat 390,000 on a warm one. A standby that takes over brings its cache with it.
+- **One writer.** Every write goes through one server. At 64 clients, that server handled 77,223 puts a second on lionturtle. On FoundationDB the writer must wait for each group's commit, so even at 128 clients it handled 26,066 single-file batches a second.
+- **Cold starts.** A restarted server fetches missing records from storage until preload finishes. A tree larger than `cache.tree_bytes` stays partly cold. On FoundationDB, 16 clients could stat 19,554 files a second from a cold cache and 218,398 a second during preload. [Cold results varied with run order](BENCHMARKS.md#foundationdb-across-releases). A standby that takes over brings its cache with it.
 - **Memory.** The cache charges each record at least what it holds, a cached file about 980 bytes, so the default `tree_bytes` of 1 GiB holds about a million files in at most 1 GiB. Raising the `[cache]` budgets keeps more of the tree in memory.
-- **Expiring records.** Once records begin to expire, which is 10 minutes in by default, each group also deletes as many as it writes. That costs lionturtle 8%, RocksDB 12%, and SQLite 22% with its p99 at 27 ms ([Expiring records](BENCHMARKS.md#expiring-records)).
-- **Network storage.** On EC2's gp3, one client's put took 2.2 to 8.4 times as long as on local NVMe, and 64 clients' puts ran at about a third to a half the rate. lionturtle hasn't run there.
+- **Expiring records.** The writer starts deleting old request records after 10 minutes by default. With a 60-second lifetime, throughput fell by 7% on lionturtle, 9% on RocksDB, 13% on FoundationDB and 15% on SQLite. SQLite's p99 rose from 3.81 to 20.75 ms.
+- **Network storage.** In an [earlier EC2 comparison](BENCHMARKS.md#network-storage), a put on gp3 took 2.2 to 8.4 times as long as on that instance's local NVMe. At 64 clients, gp3 sustained about a third to a half of the local rate. That run predates lionturtle.
 - **Disk at open.** Opening a store writes its log files: 128 MiB on SQLite, 235 MiB on RocksDB, and 144 MiB on lionturtle, which writes two more segments of that size behind it. They stay at about that size whatever the store holds.
 - **A failed write on lionturtle.** It stops the store, which answers `Unavailable` until the server restarts and recovers from its log.
 - **Idle power.** A running server keeps every core out of idle states deeper than C1, which costs power. On EC2, a put on RocksDB took 9 times as long without that ([Idle states](BENCHMARKS.md#idle-states)). `shallow_idle = false` leaves the states alone.
