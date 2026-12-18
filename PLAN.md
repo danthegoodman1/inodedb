@@ -504,6 +504,7 @@ Scope:
 - S4AO Read across small gaps in increasing keys on FoundationDB. Check interleaved directories, descending keys and sparse controls.
 - S4AP Include batches queued before dispatch in the first round of cold reads, within the existing read and op limits. Check the latency of the first answer as well as all answers.
 - S4AQ Protect a retry's record from expiry between the first miss and dispatch. Replay the seeds that exposed this race.
+- S4AR Upgrade lionturtle to 0.9.1 and check recovery and rollback with stores from 0.9.0 and 0.6.0.
 
 Out of scope:
 - Merging cold reads across queries: with read versions reused, each FoundationDB round costs one trip, and merging would trade query latency for fewer transactions.
@@ -599,6 +600,7 @@ Status ledger:
 | Complete | Work | S4AP, cold bursts | `Writer::drain` collects other queued misses when dispatching a batch read. Against the prior scheduling, `tests/examples/bursts.rs` measured 354 → 631 puts/s in pairs on FoundationDB and first-response p50 of 2.859 → 2.845 ms. Sixteen cold puts still took two commits over gRPC (`BENCHMARKS.md`, “Cold bursts on FoundationDB”). `groups::cold_names_in_one_burst_share_the_first_read_and_commit`, `groups::queued_predicates_share_one_read_limit` and a planted bug check the shared first read, commit and limit. With S4AL through S4AP, 607 workspace tests with RocksDB, 28 storage tests and 58 API tests on FoundationDB and clippy passed. |
 | Complete | Test | S4AQ, pending request reads | At `e94a8de`, seeds `16810404575340057643` and `16810404575340070610` both committed a request twice within the lifetime of its new record. A group deleted an expired record while its read was waiting for dispatch. The cached miss survived a fresh commit. `Writer::take_expired` now protects these reads along with those in flight. Both seeds and `groups::expiry_spares_a_request_read_waiting_for_dispatch` pass and all three catch the planted bug. |
 | Complete | Gate | v0.3.0 benchmarks after S4AQ | One EC2 `i7i.8xlarge` with local NVMe and eleven FoundationDB processes. `BENCHMARKS.md` records three passes of `ops` on all five backends at `bbedae9`, group commit, expiry and five failovers per lease. On the same instance against `79ad264`, FoundationDB rose from 19,930 to 22,885 puts/s at 64 clients and p99 fell from 3.554 to 3.101 ms. In bursts of 16 commits the first reply's p50 rose from 0.790 to 0.927 ms. With 2,048 shared version checks, 2,048 puts ran at 62,321 files/s against 2,772. The README tables and both themes of all three charts use the new results. |
+| Complete | Work | S4AR, lionturtle 0.9.1 | Reopened stores written by InodeDB `3356607` (lionturtle 0.9.0) and `f7ce02f` (0.6.0). After the upgraded server committed a 64 KiB file and a hard link, it was killed without shutdown. Both older servers recovered their respective stores, read the values byte for byte, overwrote the linked file and renamed the original. The upgraded server read the changes on reopening. At each step the other server was locked out and `idb fsck` passed. |
 
 ## Phase S5: Releases
 

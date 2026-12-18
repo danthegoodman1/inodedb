@@ -1212,9 +1212,9 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "lionturtle"
-version = "0.9.0"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b4c9dc18d547728558db8408b149b02d8d2ee9322130c5cc8fe130747b9722ac"
+checksum = "fa57a06ff301c29cdd26d22d5c6cdb0a75299a05b64696554b4b79d026d16b91"
 dependencies = [
  "arc-swap",
  "bbtree",
